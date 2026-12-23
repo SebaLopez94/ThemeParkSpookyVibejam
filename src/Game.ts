@@ -13,7 +13,7 @@ import { VisitorSystem } from './systems/VisitorSystem';
 import { Decoration } from './entities/Decoration';
 import { Service } from './entities/Service';
 import { Shop } from './entities/Shop';
-import { disposeEmojiTextureCache, disposeVisitorModelCache } from './entities/Visitor';
+import { disposeEmojiTextureCache } from './entities/Visitor';
 import { GridHelper, GRID_SIZE } from './utils/GridHelper';
 import { isMobile } from './utils/platform';
 import { EventBus } from './utils/EventBus';
@@ -95,7 +95,10 @@ export interface GameEvents {
 export class Game {
   private static readonly SAVE_VERSION = 1;
   private static readonly DEFAULT_ENTRANCE_PATH_COUNT = 14;
+  private static readonly DESKTOP_TARGET_FPS = 60;
+  private static readonly MOBILE_TARGET_FPS = 30;
   private scene: GameScene;
+  private lastHoveredBuildingId: SelectedBuildingInfo['id'] | null = null;
   private renderer: GameRenderer;
   private gameLoop: GameLoop;
   private buildingSystem: BuildingSystem;
@@ -300,12 +303,14 @@ export class Game {
     // Init lantern pool immediately after scene so all 20 PointLights are added
     // before the first render — shader compiles once at startup, never again.
     lanternPool.init(this.scene.scene);
-    // Cap mobile to ~30 fps — halves simulation + render work without affecting
-    // gameplay (all motion uses deltaTime).  Desktop runs uncapped.
+    // Frame-rate targets: ~30 fps on mobile, ~60 fps on desktop. Without a
+    // desktop target a 144/240 Hz monitor renders 2-4x the frames a management
+    // game needs, which is pure GPU/CPU load. Gameplay is unaffected: all
+    // motion uses deltaTime.
     this.gameLoop = new GameLoop(
       deltaTime => this.update(deltaTime),
       () => this.render(),
-      isMobile() ? 1000 / 30 : 0
+      isMobile() ? Game.MOBILE_TARGET_FPS : Game.DESKTOP_TARGET_FPS
     );
 
     this.pathfindingSystem = new PathfindingSystem();
@@ -595,7 +600,7 @@ export class Game {
       this.hoveredGridPosition = position;
       this.updatePreview();
       if (!this.selectedBuilding && Date.now() >= this._hoverAllowedAt) {
-        this.events.emit('buildingHovered', position ? this.buildingInfoAtCell(position) : null);
+        this.emitBuildingHovered(position ? this.buildingInfoAtCell(position) : null);
       }
     };
     this.mouseController.onGridClick = position => {
@@ -793,6 +798,17 @@ export class Game {
   }
 
   /** Returns building info at a grid cell without side-effects (no highlight, no selection). */
+  /**
+   * Emits `buildingHovered` only when the hovered building changes. Grid hover
+   * fires on every mouse move, and each emit re-renders the React UI.
+   */
+  private emitBuildingHovered(info: SelectedBuildingInfo | null): void {
+    const id = info?.id ?? null;
+    if (id === this.lastHoveredBuildingId) return;
+    this.lastHoveredBuildingId = id;
+    this.events.emit('buildingHovered', info);
+  }
+
   private buildingInfoAtCell(position: GridPosition): SelectedBuildingInfo | null {
     const result = this.buildingSystem.getBuildingAtCell(position);
     if (!result) return null;
@@ -873,7 +889,7 @@ export class Game {
       this.playInstantOneShot(this.buildTrack);
       // Suppress hover tooltip briefly so it doesn't pop on the just-placed building
       this._hoverAllowedAt = Date.now() + 700;
-      this.events.emit('buildingHovered', null);
+      this.emitBuildingHovered(null);
       if (this.movingBuilding) {
         this.movingBuilding = null;
         if (placedType !== BuildingType.PATH) {
@@ -1390,7 +1406,7 @@ export class Game {
       this.restoreMovedBuilding();
     }
     this.selectedBuilding = definition;
-    this.events.emit('buildingHovered', null);
+    this.emitBuildingHovered(null);
     this.buildRotation = 0;
     this.events.emit('rotationChange', 0);
     this.mouseController.onBuildRotate = dir => this.rotateBuild(dir);
@@ -2102,9 +2118,8 @@ export class Game {
       this.selectionHighlight = null;
     }
     this.buildingSystem.clear();
-    this.visitorSystem.clear();
+    this.visitorSystem.dispose();
     disposeEmojiTextureCache();
-    disposeVisitorModelCache();
     disposeBuildingGLTFCache();
     this.scene.dispose();
     this.renderer.dispose();

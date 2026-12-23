@@ -12,8 +12,6 @@ const BAR_COLOR: Partial<Record<string, string>> = {
 
 interface BuildingTooltipProps {
   info: SelectedBuildingInfo | null;
-  mouseX: number;
-  mouseY: number;
 }
 
 const TYPE_COLOR: Record<BuildingType, string> = {
@@ -38,7 +36,15 @@ const OFFSET_X = 16;
 const OFFSET_Y = -8;
 const TOOLTIP_W = 200;
 
-export function BuildingTooltip({ info, mouseX, mouseY }: BuildingTooltipProps) {
+/** Tooltip corner for a cursor position, kept inside the viewport horizontally. */
+function tooltipPosition(mouseX: number, mouseY: number): { left: number; top: number } {
+  const left = mouseX + OFFSET_X + TOOLTIP_W > window.innerWidth
+    ? mouseX - TOOLTIP_W - OFFSET_X
+    : mouseX + OFFSET_X;
+  return { left, top: mouseY + OFFSET_Y };
+}
+
+export function BuildingTooltip({ info }: BuildingTooltipProps) {
   // Delay showing the tooltip so fast mouse passes don't trigger it
   const [visibleInfo, setVisibleInfo] = useState<SelectedBuildingInfo | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -56,13 +62,41 @@ export function BuildingTooltip({ info, mouseX, mouseY }: BuildingTooltipProps) 
     return () => { if (timerRef.current) clearTimeout(timerRef.current); };
   }, [info]);
 
-  // Keep tooltip inside viewport horizontally
-  const left = mouseX + OFFSET_X + TOOLTIP_W > window.innerWidth
-    ? mouseX - TOOLTIP_W - OFFSET_X
-    : mouseX + OFFSET_X;
-  const top = mouseY + OFFSET_Y;
+  // The cursor is tracked here and written straight to the DOM node: a mouse
+  // move must never re-render React (it used to re-render the whole App).
+  const mouseRef = useRef({ x: 0, y: 0 });
+  const nodeRef = useRef<HTMLDivElement | null>(null);
 
+  useEffect(() => {
+    const onMouseMove = (event: MouseEvent) => {
+      mouseRef.current.x = event.clientX;
+      mouseRef.current.y = event.clientY;
+      const node = nodeRef.current;
+      if (!node) return;
+      const position = tooltipPosition(event.clientX, event.clientY);
+      node.style.left = `${position.left}px`;
+      node.style.top = `${position.top}px`;
+    };
+    window.addEventListener('mousemove', onMouseMove, { passive: true });
+    return () => window.removeEventListener('mousemove', onMouseMove);
+  }, []);
+
+  const { left, top } = tooltipPosition(mouseRef.current.x, mouseRef.current.y);
+
+  // The positioned anchor stays mounted (empty when no tooltip is shown) so the
+  // mouse handler always has a node to move; the animated card lives inside it.
   return (
+    <div
+      ref={nodeRef}
+      style={{
+        position: 'fixed',
+        left,
+        top,
+        zIndex: 200,
+        pointerEvents: 'none',
+        width: TOOLTIP_W,
+      }}
+    >
     <AnimatePresence>
       {visibleInfo && (
         <motion.div
@@ -71,14 +105,6 @@ export function BuildingTooltip({ info, mouseX, mouseY }: BuildingTooltipProps) 
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.94, transition: { duration: 0.1 } }}
           transition={{ duration: 0.12, ease: 'easeOut' }}
-          style={{
-            position: 'fixed',
-            left,
-            top,
-            zIndex: 200,
-            pointerEvents: 'none',
-            width: TOOLTIP_W,
-          }}
         >
           <div style={{
             background: `linear-gradient(160deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0) 55%), ${TYPE_BG[visibleInfo.buildingType]}`,
@@ -151,6 +177,7 @@ export function BuildingTooltip({ info, mouseX, mouseY }: BuildingTooltipProps) 
         </motion.div>
       )}
     </AnimatePresence>
+    </div>
   );
 }
 

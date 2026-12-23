@@ -1,23 +1,16 @@
 import * as THREE from 'three';
-import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
-import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { GridPosition, VisitorData, VisitorNeedType, VisitorPersonality, VisitorThought } from '../types';
 import { GridHelper } from '../utils/GridHelper';
-import { sharedGLTFLoader } from '../core/AssetLoader';
 import { isMobile } from '../utils/platform';
 
 const PERSONALITIES: VisitorPersonality[] = ['thrill_seeker', 'foodie', 'relaxer'];
-const VISITOR_MODEL_PATHS = ['/models/kid1.glb', '/models/kid2.glb', '/models/kid3.glb'] as const;
 export type VisitorKidNumber = 1 | 2 | 3;
-const MOBILE_DEVICE_REGEX = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile/i;
 
 /**
  * Cached once at module load — avoids re-running the UA regex on every Visitor
- * constructor call (200 visitors × regex = measurable overhead; also used to
- * skip GLTF loading on mobile where SkinnedMesh + AnimationMixer cause OOM).
+ * constructor call (200 visitors × regex = measurable overhead).
  */
 const IS_MOBILE = isMobile();
-const SHOULD_SKIP_VISITOR_MIXER = MOBILE_DEVICE_REGEX.test(navigator.userAgent);
 
 function pickRandomPersonality(): VisitorPersonality {
   return PERSONALITIES[Math.floor(Math.random() * PERSONALITIES.length)];
@@ -37,57 +30,12 @@ const FALLBACK_BODY_MATS = [
   0xaf8dc9, 0x84b0a5, 0xd39267, 0x78848d,
 ].map(c => new THREE.MeshStandardMaterial({ color: c, roughness: 0.78, metalness: 0 }));
 
-// ---------------------------------------------------------------------------
-// GLTF model cache — process each model path exactly once, then clone it for
-// every subsequent visitor with SkeletonUtils.clone().
-//
-// Result: geometries + materials are shared across all visitors of the same
-// model. GPU material count: 200 visitors × ~4 mats → 3 models × ~4 mats = 12.
-// AnimationClips are read-only data and safe to share across mixers.
-// ---------------------------------------------------------------------------
-interface CachedGltfModel {
-  scene:    THREE.Group;
-  clips:    THREE.AnimationClip[];
-}
-const GLTF_MODEL_CACHE = new Map<string, CachedGltfModel>();
-
 const EMOJI_TEXTURE_CACHE = new Map<string, THREE.CanvasTexture>();
 
 /** Call once at game shutdown to release GPU memory held by cached emoji textures. */
 export function disposeEmojiTextureCache(): void {
   EMOJI_TEXTURE_CACHE.forEach(tex => tex.dispose());
   EMOJI_TEXTURE_CACHE.clear();
-}
-
-export function disposeVisitorModelCache(): void {
-  const disposedGeometries = new Set<THREE.BufferGeometry>();
-  const disposedMaterials = new Set<THREE.Material>();
-  const disposedTextures = new Set<THREE.Texture>();
-
-  GLTF_MODEL_CACHE.forEach(entry => {
-    entry.scene.traverse(child => {
-      if (!(child instanceof THREE.Mesh) && !(child instanceof THREE.SkinnedMesh)) return;
-      if (child.geometry && !disposedGeometries.has(child.geometry)) {
-        child.geometry.dispose();
-        disposedGeometries.add(child.geometry);
-      }
-
-      const materials = Array.isArray(child.material) ? child.material : [child.material as THREE.Material];
-      materials.forEach(material => {
-        if (!material || disposedMaterials.has(material)) return;
-        Object.values(material).forEach(value => {
-          if (value instanceof THREE.Texture && !disposedTextures.has(value)) {
-            value.source.data?.close?.();
-            value.dispose();
-            disposedTextures.add(value);
-          }
-        });
-        material.dispose();
-        disposedMaterials.add(material);
-      });
-    });
-  });
-  GLTF_MODEL_CACHE.clear();
 }
 
 function getEmojiTexture(emoji: string): THREE.CanvasTexture {
@@ -133,9 +81,15 @@ export class Visitor {
   public readonly kidNumber: number;
   private moveSpeed = 1;
 
-  private mixer: THREE.AnimationMixer | null = null;
-  private walkAction: THREE.AnimationAction | null = null;
   private isMoving = false;
+  /**
+   * Seconds into the current walk loop. The animated body itself is drawn by
+   * VisitorCrowdRenderer (one instanced mesh per kid model) — this entity only
+   * owns the transform and the walk phase that the renderer reads each frame.
+   */
+  private walkClock = 0;
+  /** True once the crowd renderer draws this visitor's real model. */
+  private bodyModelReady = false;
   private fallbackModel: THREE.Group | null = null;
   private walkBobPhase = Math.random() * Math.PI * 2;
 
@@ -218,7 +172,34 @@ export class Visitor {
     this.mesh.add(this.emojiSprite);
 
     this.createFallbackModel();
-    this.loadModel();
+  }
+
+  /** Whether the walk cycle should be playing (false = rest pose). */
+  public get isWalking(): boolean {
+    return this.isMoving;
+  }
+
+  /** Seconds into the walk loop — restarts whenever the visitor sets off again. */
+  public get walkTime(): number {
+    return this.walkClock;
+  }
+
+  public get hasBodyModel(): boolean {
+    return this.bodyModelReady;
+  }
+
+  /**
+   * Called by VisitorCrowdRenderer the first frame it can draw this visitor's
+   * kid model: the placeholder capsule is dropped and the arrival mood shown.
+   */
+  public onBodyModelReady(): void {
+    if (this.bodyModelReady) return;
+    this.bodyModelReady = true;
+    this.removeFallbackModel();
+    this.showMoodWithOptions(
+      { kind: 'excited', emoji: '🎉', message: 'Arrived at the park!', duration: 2.2 },
+      { force: true, cooldownSeconds: 0 }
+    );
   }
 
   private createFallbackModel(): void {
@@ -248,144 +229,11 @@ export class Visitor {
     this.fallbackModel = null;
   }
 
-  private loadModel(): void {
-    const modelPath = VISITOR_MODEL_PATHS[this.kidNumber - 1];
-
-    const cached = GLTF_MODEL_CACHE.get(modelPath);
-    if (cached) {
-      // Fast path: clone the pre-processed template — zero parse, shared GPU resources.
-      this.attachCachedModel(cached);
-      return;
-    }
-
-    sharedGLTFLoader.load(modelPath, (gltf) => {
-      // First visitor of this model type: process, cache, then attach.
-      const entry = this.processAndCacheGltf(gltf, modelPath);
-      this.attachCachedModel(entry);
-    }, undefined, () => {
-      // Keep the lightweight fallback visible if the model cannot be loaded.
-    });
-  }
-
-  /**
-   * Processes a raw GLTF result: computes scale, applies material tweaks, stores
-   * the result in GLTF_MODEL_CACHE.  Runs exactly once per model path.
-   */
-  private processAndCacheGltf(gltf: GLTF, modelPath: string): CachedGltfModel {
-    const scene = gltf.scene;
-    scene.updateMatrixWorld(true);
-
-    const box    = new THREE.Box3().setFromObject(scene);
-    const height = box.getSize(new THREE.Vector3()).y;
-    const scale  = height > 0.01 ? 0.9 / height : 0.5;
-    const yNudge = modelPath.includes('kid2') ? 0.12 : modelPath.includes('kid3') ? 0.08 : 0.05;
-    const isKid3 = modelPath.includes('kid3');
-
-    scene.scale.setScalar(scale);
-    scene.position.y = -box.min.y * scale + yNudge;
-
-    // Visitors never cast shadows — from isometric view they're too small to notice,
-    // and keeping them out of the shadow pass removes ~200 skinned-mesh draw calls
-    // from the depth render, allowing shadowMap.autoUpdate = false to be effective.
-    scene.traverse(child => {
-      if (!(child instanceof THREE.Mesh) && !(child instanceof THREE.SkinnedMesh)) return;
-      child.castShadow = false;
-      const mats = Array.isArray(child.material) ? child.material : [child.material];
-      mats.forEach(mat => {
-        if (!mat) return;
-        const colorMat = mat as THREE.Material & {
-          color?: THREE.Color;
-          emissive?: THREE.Color;
-          emissiveIntensity?: number;
-          roughness?: number;
-          metalness?: number;
-          envMapIntensity?: number;
-          toneMapped?: boolean;
-        };
-
-        if (colorMat.color) {
-          colorMat.color.multiplyScalar(1.48);
-          colorMat.color.offsetHSL(0, -0.01, 0.17);
-        }
-        if (typeof colorMat.roughness === 'number') {
-          colorMat.roughness = Math.max(colorMat.roughness, 0.66);
-        }
-        if (typeof colorMat.metalness === 'number') {
-          colorMat.metalness = 0;
-        }
-        if (typeof colorMat.envMapIntensity === 'number') {
-          colorMat.envMapIntensity = 0.18;
-        }
-        if (colorMat.emissive) {
-          colorMat.emissive.setRGB(0, 0, 0);
-        }
-        if (typeof colorMat.emissiveIntensity === 'number') {
-          colorMat.emissiveIntensity = 0;
-        }
-        colorMat.needsUpdate = true;
-        if (mat.alphaTest > 0) {
-          // Keep cutout materials in alpha-test mode so faces/hair cards
-          // don't sort like translucent glass and appear sliced.
-          mat.transparent = false;
-          mat.depthWrite  = true;
-        } else if (mat.transparent) {
-          mat.transparent = true;
-          mat.depthWrite  = false;
-        }
-        // kid3 uses facial card layering that breaks with global polygon offset.
-        if (isKid3) {
-          mat.polygonOffset       = false;
-          mat.polygonOffsetFactor = 0;
-          mat.polygonOffsetUnits  = 0;
-        } else {
-          mat.polygonOffset       = true;
-          mat.polygonOffsetFactor = -1;
-          mat.polygonOffsetUnits  = -1;
-        }
-      });
-    });
-
-    const entry: CachedGltfModel = { scene, clips: gltf.animations };
-    GLTF_MODEL_CACHE.set(modelPath, entry);
-    return entry;
-  }
-
-  /**
-   * Clones the cached scene with SkeletonUtils (handles SkinnedMesh / bone rebinding).
-   * Clones share geometries and materials with the template — only transforms and
-   * skeleton state are independent per visitor.
-   */
-  private attachCachedModel(cached: CachedGltfModel): void {
-    const model = SkeletonUtils.clone(cached.scene) as THREE.Group;
-    this.removeFallbackModel();
-    this.mesh.add(model);
-
-    this.showMoodWithOptions(
-      { kind: 'excited', emoji: '🎉', message: 'Arrived at the park!', duration: 2.2 },
-      { force: true, cooldownSeconds: 0 }
-    );
-
-    // Mobile caps at 20 visitors — 20 AnimationMixers is negligible overhead.
-    // Always enable the walk animation so visitors look alive on all devices.
-    if (cached.clips.length > 0) {
-      this.mixer    = new THREE.AnimationMixer(model);
-      const walkClip = cached.clips.find(c => c.name.toLowerCase().includes('walk')) ?? cached.clips[0];
-      this.walkAction = this.mixer.clipAction(walkClip);
-      this.walkAction.setLoop(THREE.LoopRepeat, Infinity);
-      if (this.isMoving) this.walkAction.play();
-    }
-  }
-
   private setMoving(moving: boolean): void {
     if (moving === this.isMoving) return;
     this.isMoving = moving;
-
-    if (!this.walkAction) return;
-    if (moving) {
-      this.walkAction.play();
-    } else {
-      this.walkAction.stop();
-    }
+    // Each walk starts from the first frame of the cycle.
+    if (moving) this.walkClock = 0;
   }
 
   public setPath(path: GridPosition[]): void {
@@ -401,7 +249,7 @@ export class Visitor {
    * @param moodDecay - Math.pow(0.995, deltaTime*60), computed once per frame
    */
   public update(deltaTime: number, hygieneDecayMultiplier: number, now: number, moodDecay: number): void {
-    if (this.mixer && this.isMoving) this.mixer.update(deltaTime);
+    if (this.isMoving) this.walkClock += deltaTime;
 
     // Entry animation: shrink + rise as visitor "boards" the ride
     if (this.entryAnimTimer > 0) {
@@ -473,7 +321,7 @@ export class Visitor {
 
   private updateWalkPresentation(deltaTime: number): void {
     if (this.entryAnimTimer > 0 || this.exitAnimTimer > 0 || this.data.currentActivity) return;
-    if (this.mixer) {
+    if (this.bodyModelReady) {
       if (!this.isMoving) {
         this.mesh.position.y = THREE.MathUtils.lerp(this.mesh.position.y, 0, 0.22);
       }
@@ -671,11 +519,6 @@ export class Visitor {
   }
 
   public dispose(): void {
-    if (this.mixer) {
-      this.mixer.stopAllAction();
-      this.mixer.uncacheRoot(this.mixer.getRoot());
-      this.mixer = null;
-    }
     this.removeFallbackModel();
 
     // emojiMaterial is per-visitor — safe to dispose.
@@ -684,12 +527,8 @@ export class Visitor {
     this.emojiMaterial.map = null;
     this.emojiMaterial.dispose();
 
-    // GLTF model meshes use geometries and materials that are SHARED across all
-    // visitors of the same model type via SkeletonUtils.clone().  Disposing them
-    // here would corrupt every other visitor still in the scene that references
-    // the same GPU buffers — causing missing/black textures and WebGL errors.
-    // The VisitorSystem already calls scene.remove(visitor.mesh) before dispose(),
-    // which is sufficient for the cloned Object3D tree to be GC'd by JS.
+    // The kid model (geometry, materials, animation texture) belongs to
+    // VisitorCrowdRenderer and is shared by every visitor — nothing to free here.
     // Fallback model resources (FALLBACK_*_GEO, FALLBACK_*_MAT) are module-level
     // singletons and are likewise never disposed per-visitor.
   }

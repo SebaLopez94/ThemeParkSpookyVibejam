@@ -5,6 +5,7 @@ import { Service } from '../entities/Service';
 import { Shop } from '../entities/Shop';
 import { Visitor, VisitorKidNumber } from '../entities/Visitor';
 import { PathfindingSystem } from './PathfindingSystem';
+import { VisitorCrowdRenderer } from './VisitorCrowdRenderer';
 import { GridHelper } from '../utils/GridHelper';
 import { GridPosition, ShopType, VisitorNeedType, VisitorThought } from '../types';
 import { isMobile } from '../utils/platform';
@@ -72,6 +73,8 @@ export class VisitorSystem {
   private visitorDecisionCooldowns: Map<string, number> = new Map();
   private scene: THREE.Scene;
   private pathfinding: PathfindingSystem;
+  /** Draws every visitor body with one instanced mesh per kid model. */
+  private readonly crowd: VisitorCrowdRenderer;
   private spawnTimer = 0;
   private spawnInterval = 4 + Math.random() * 3;
   private restoreSpawnRemaining = 0;
@@ -197,6 +200,7 @@ export class VisitorSystem {
   constructor(scene: THREE.Scene, pathfinding: PathfindingSystem) {
     this.scene = scene;
     this.pathfinding = pathfinding;
+    this.crowd = new VisitorCrowdRenderer(scene, this.maxVisitors);
   }
 
   public setEntrancePosition(position: GridPosition): void {
@@ -361,6 +365,9 @@ export class VisitorSystem {
       this.removeVisitor(id);
       this.onVisitorLeave?.();
     });
+
+    // Push this frame's transforms + walk phases to the instanced crowd meshes.
+    this.crowd.sync(this.visitors.values());
 
     if (toRemove.length > 0) {
       // Roll the leave window forward if it expired
@@ -966,5 +973,12 @@ export class VisitorSystem {
     this.restoreSpawnTimer = 0;
     this.densityMapCache.clear();
     this.densityRefreshTimer = 0;
+    this.crowd.reset();
+  }
+
+  /** Removes every visitor and frees the shared crowd models. */
+  public dispose(): void {
+    this.clear();
+    this.crowd.dispose();
   }
 }

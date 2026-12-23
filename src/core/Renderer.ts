@@ -3,9 +3,16 @@ import { isMobile } from '../utils/platform';
 
 const BACKGROUND_FOG_LAYER = 1;
 
-type HeightFogShaderHandle = {
-  uniforms: Record<string, { value: unknown }>;
-};
+/**
+ * Octaves of simplex noise per fog sample (two samples per fragment).
+ * The noise only tints the fog by a few percent, so octaves above the second
+ * are invisible while each one costs a full 3D simplex evaluation on every
+ * fogged pixel. Compile-time constant so the GLSL loop is unrolled.
+ */
+const FOG_NOISE_OCTAVES = 2;
+/** Fog drift speed in noise-time units per second (frame-rate independent). */
+const FOG_TIME_SPEED_DESKTOP = 0.432;
+const FOG_TIME_SPEED_MOBILE = 0.144;
 
 const HEIGHT_FOG_NOISE = `
 vec3 mod289(vec3 x){ return x - floor(x * (1.0 / 289.0)) * 289.0; }
@@ -52,21 +59,16 @@ float snoise(vec3 v){
   return 105.0 * dot(m*m, vec4(dot(p0,x0), dot(p1,x1), dot(p2,x2), dot(p3,x3)));
 }
 
-float fbmBase(vec3 p, int octaves) {
+float fbm01(vec3 p) {
   float value = 0.0;
   float amp = 0.5;
   float freq = 1.0;
-  for (int i = 0; i < 6; i++) {
-    if (i >= octaves) break;
+  for (int i = 0; i < FOG_NOISE_OCTAVES; i++) {
     value += amp * snoise(p * freq);
     freq *= 2.0;
     amp *= 0.5;
   }
-  return value;
-}
-
-float fbm01(vec3 p, int octaves) {
-  return clamp(fbmBase(p, octaves) * 0.5 + 0.5, 0.0, 1.0);
+  return clamp(value * 0.5 + 0.5, 0.0, 1.0);
 }
 `;
 
@@ -74,14 +76,32 @@ export class GameRenderer {
   public renderer: THREE.WebGLRenderer;
   private readonly mobile: boolean;
   private readonly fogPatchedMaterials = new WeakSet<THREE.Material>();
-  private readonly heightFogMaterials = new Set<THREE.Material>();
-  private fogTime = 0;
+  /**
+   * One uniform set shared by every fog-patched material: the values are
+   * identical for all of them, so updating uTime is a single write per frame
+   * instead of a walk over every material.
+   */
+  private readonly fogUniforms: Record<string, THREE.IUniform>;
   private fogPatchFrame = 0;
-  private fogUniformFrame = 0;
+  private lastFogTimestamp = 0;
 
   constructor(container: HTMLElement) {
     const mobile = isMobile();
     this.mobile = mobile;
+    this.fogUniforms = {
+      uFogRadius: { value: mobile ? 205 : 285 },
+      uFogColor: { value: new THREE.Color(0x79819f) },
+      uFogTop: { value: mobile ? 7.2 : 8.4 },
+      uFogDepth: { value: mobile ? 6.2 : 7.4 },
+      uFogOpacity: { value: mobile ? 0.24 : 0.50 },
+      uFogExponent: { value: 0.95 },
+      uNoiseScale: { value: mobile ? 0.085 : 0.14 },
+      uNoiseStrength: { value: mobile ? 0.018 : 0.028 },
+      uWindDir: { value: new THREE.Vector2(0.0, 1.0) },
+      uWindSpeed: { value: mobile ? 0.16 : 0.23 },
+      uVerticalBillow: { value: mobile ? 0.008 : 0.014 },
+      uTime: { value: 0 },
+    };
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: !mobile,
@@ -114,19 +134,7 @@ export class GameRenderer {
     material.onBeforeCompile = (shader, renderer) => {
       originalOnBeforeCompile?.(shader, renderer);
 
-      shader.uniforms.uFogRadius = { value: this.mobile ? 205 : 285 };
-      shader.uniforms.uFogColor = { value: new THREE.Color(0x79819f) };
-      shader.uniforms.uFogTop = { value: this.mobile ? 7.2 : 8.4 };
-      shader.uniforms.uFogDepth = { value: this.mobile ? 6.2 : 7.4 };
-      shader.uniforms.uFogOpacity = { value: this.mobile ? 0.24 : 0.50 };
-      shader.uniforms.uFogExponent = { value: 0.95 };
-      shader.uniforms.uNoiseScale = { value: this.mobile ? 0.085 : 0.14 };
-      shader.uniforms.uNoiseStrength = { value: this.mobile ? 0.018 : 0.028 };
-      shader.uniforms.uNoiseOctaves = { value: this.mobile ? 3 : 5 };
-      shader.uniforms.uWindDir = { value: new THREE.Vector2(0.0, 1.0) };
-      shader.uniforms.uWindSpeed = { value: this.mobile ? 0.16 : 0.23 };
-      shader.uniforms.uVerticalBillow = { value: this.mobile ? 0.008 : 0.014 };
-      shader.uniforms.uTime = { value: 0 };
+      Object.assign(shader.uniforms, this.fogUniforms);
 
       shader.vertexShader = `varying vec3 vWorldPos;\n${shader.vertexShader}`;
       shader.vertexShader = shader.vertexShader.replace(
@@ -149,11 +157,11 @@ export class GameRenderer {
         uniform float uFogExponent;
         uniform float uNoiseScale;
         uniform float uNoiseStrength;
-        uniform int uNoiseOctaves;
         uniform vec2 uWindDir;
         uniform float uWindSpeed;
         uniform float uVerticalBillow;
         uniform float uTime;
+        #define FOG_NOISE_OCTAVES ${FOG_NOISE_OCTAVES}
         ${HEIGHT_FOG_NOISE}
         ${shader.fragmentShader}
       `;
@@ -178,7 +186,7 @@ export class GameRenderer {
               sampleB += vec3(-uWindDir.y, 0.0, uWindDir.x) * uWindSpeed * 0.6 * uTime * uNoiseScale;
               sampleB.y += sin(uTime * 0.09 + sampleB.x * 0.55 + sampleB.z * 0.62) * (uVerticalBillow * 0.8);
 
-              float noiseMix = mix(fbm01(sampleA, uNoiseOctaves), fbm01(sampleB, uNoiseOctaves), 0.42);
+              float noiseMix = mix(fbm01(sampleA), fbm01(sampleB), 0.42);
               float effectiveStrength = uNoiseStrength * 0.025;
               float noiseMod = mix(1.0 - effectiveStrength, 1.0 + effectiveStrength, noiseMix);
               float radiusFactor = 1.0 - smoothstep(uFogRadius * 0.74, uFogRadius, distXZ);
@@ -191,13 +199,11 @@ export class GameRenderer {
           }
         }`
       );
-
-      const userData = material.userData as { heightFogShader?: HeightFogShaderHandle };
-      userData.heightFogShader = { uniforms: shader.uniforms as Record<string, { value: unknown }> };
-      this.heightFogMaterials.add(material);
     };
 
-    material.customProgramCacheKey = () => `${originalCustomProgramCacheKey()}|height-fog-v3|${material.uuid}`;
+    // No per-material component in the key: the patch is identical everywhere,
+    // so materials with the same features share one compiled program.
+    material.customProgramCacheKey = () => `${originalCustomProgramCacheKey()}|height-fog-v4`;
     material.needsUpdate = true;
     this.fogPatchedMaterials.add(material);
   }
@@ -214,11 +220,12 @@ export class GameRenderer {
   }
 
   private updateHeightFog(): void {
-    this.heightFogMaterials.forEach(material => {
-      const handle = (material.userData as { heightFogShader?: HeightFogShaderHandle }).heightFogShader;
-      if (!handle?.uniforms.uTime) return;
-      handle.uniforms.uTime.value = this.fogTime;
-    });
+    const now = performance.now();
+    // Clamp so a background-tab pause doesn't make the fog jump.
+    const elapsed = this.lastFogTimestamp === 0 ? 0 : Math.min((now - this.lastFogTimestamp) / 1000, 0.1);
+    this.lastFogTimestamp = now;
+    const speed = this.mobile ? FOG_TIME_SPEED_MOBILE : FOG_TIME_SPEED_DESKTOP;
+    (this.fogUniforms.uTime.value as number) += elapsed * speed;
   }
 
   public initPostProcessing(): void {
@@ -234,11 +241,7 @@ export class GameRenderer {
     if (this.fogPatchFrame++ % patchEvery === 0) {
       this.patchSceneHeightFog(scene);
     }
-    this.fogTime += this.mobile ? 0.0048 : 0.0072;
-    const uniformEvery = this.mobile ? 3 : 2;
-    if (this.fogUniformFrame++ % uniformEvery === 0) {
-      this.updateHeightFog();
-    }
+    this.updateHeightFog();
     this.renderer.render(scene, camera);
   }
 

@@ -233,7 +233,6 @@ function App() {
   const [guideLines, setGuideLines] = useState<GuideLine[] | undefined>(undefined);
   const [pendingSaveData, setPendingSaveData] = useState<unknown | null>(null);
   const [hoveredBuilding, setHoveredBuilding] = useState<SelectedBuildingInfo | null>(null);
-  const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
 
   const pushToast = (tone: ToastItem['tone'], message: string) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -285,8 +284,6 @@ function App() {
     events.on('newThought', msg => setThoughtsFeed(prev => mergeFeed(msg, prev)));
     events.on('buildingHovered', info => setHoveredBuilding(info));
 
-    const onMouseMove = (e: MouseEvent) => setMousePos({ x: e.clientX, y: e.clientY });
-    if (!isMobile) window.addEventListener('mousemove', onMouseMove);
     events.on('challengeCompleted', challenge => {
       const celebrationIds: Record<string, { title: string; sub: string }> = {
         challenge_first_ride:   { title: 'ðŸŽ¡ FIRST RIDE OPEN!',      sub: 'The crowds are flooding in!' },
@@ -352,7 +349,6 @@ function App() {
     }
 
     return () => {
-      if (!isMobile) window.removeEventListener('mousemove', onMouseMove);
       setOpeningIntroActive(false);
       setOpeningIntroLoading(false);
       setMenuTransitioning(false);
@@ -1422,8 +1418,6 @@ function App() {
       {!openingIntroActive && !isMobile && (
         <BuildingTooltip
           info={hoveredBuilding}
-          mouseX={mousePos.x}
-          mouseY={mousePos.y}
         />
       )}
     </div>

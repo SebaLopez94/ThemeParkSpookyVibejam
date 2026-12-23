@@ -409,6 +409,7 @@ Typed events:
 - `researchUpdate` — ResearchState
 - `challengesUpdate` — ChallengeState[]
 - `challengeCompleted` — ChallengeState
+- `buildingHovered` — SelectedBuildingInfo | null (only when the hovered building changes)
 
 ### Pathfinding (PathfindingSystem)
 
@@ -428,3 +429,34 @@ Previously, A* was called for every candidate building on every activity assignm
 
 A single `isMobile(): boolean` is exported from `src/utils/platform.ts`.
 Previously duplicated in `Scene.ts`, `Renderer.ts`, and `Visitor.ts`.
+
+### Frame Rate (GameLoop)
+
+- `GameLoop` takes a **target frame rate** and renders every Nth display refresh, choosing N so the result is the closest rate not below the target.
+- Desktop target: `60` fps (60 on 60/120/240 Hz displays, 72 on 144 Hz). Mobile target: `30` fps.
+- The display refresh rate is measured from `requestAnimationFrame` timestamps and re-estimated continuously.
+- All simulation uses `deltaTime` (capped at `0.1 s`), so the cap does not change gameplay speed.
+
+### Visitor Rendering (VisitorCrowdRenderer)
+
+- Visitor bodies are **not** individual skinned meshes. `VisitorCrowdRenderer` draws every visitor of a given kid model with one `InstancedMesh` per material.
+- The walk cycle is baked once per model into a vertex animation texture (`32` frames plus the rest pose); each instance only carries its animation frame.
+- `Visitor` owns simulation state plus its small in-world extras (mood emoji, and a fallback capsule until the model is baked) and exposes `isWalking` / `walkTime` for the renderer.
+- `VisitorSystem.update()` calls `crowd.sync(visitors)` once per frame after visitors are updated and removed.
+- Visitors hidden inside a ride are skipped, exactly as their group visibility dictates.
+
+### Model Polygon Budgets
+
+- Models in `public/models` are decimated with `npm run optimize:models` (`scripts/optimize-models.mjs`), which holds a per-model triangle budget (rides `45k–70k`, shops and services `18k`, decorations `2k–8k`, visitors `4k`; a result up to 2× its budget is accepted).
+- The surrounding forest ring uses dedicated `tree_bg.glb` / `tree2_bg.glb` variants (`~1.5k` triangles) because it is 240 instances seen through fog.
+- A model added later should be run through the script before shipping; the script skips models already within budget.
+
+### Height Fog
+
+- Height fog is patched into every standard material on the fog layer. All patched materials share one uniform set and one program cache key, so materials with the same features share a compiled shader.
+- Fog noise uses `2` simplex octaves per sample; fog drift is time-based, not frame-based.
+
+### Hover Events
+
+- `buildingHovered` is emitted only when the hovered building changes, not on every mouse move.
+- `BuildingTooltip` tracks the cursor itself and moves its DOM node directly; mouse movement does not re-render React.
