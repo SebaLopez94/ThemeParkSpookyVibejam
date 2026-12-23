@@ -19,6 +19,7 @@ import {
   X
 } from 'lucide-react';
 import { Game } from './Game';
+import { DEFAULT_TICKET_PRICE, GAME_TITLE, GameSpeed, MAX_TICKET_PRICE, STARTING_MONEY } from './data/simulation';
 import { INITIAL_UNLOCKED_BUILDINGS, getPathDefinition } from './data/buildings';
 import { ChallengesPanel } from './ui/ChallengesPanel';
 import { BuildMenu } from './ui/BuildMenu';
@@ -169,6 +170,13 @@ function pickGateKeeperLine(economy: EconomyState, latestThought?: FeedMessage):
   return pickRandomGateKeeperJoke();
 }
 
+/**
+ * Longest the opening stays on a black screen waiting for the scene to be
+ * loaded and warmed up. Normally that takes well under a second; this only
+ * bounds a stalled or very slow asset download.
+ */
+const OPENING_VISUALS_TIMEOUT_MS = 6000;
+
 function App() {
   const containerRef = useRef<HTMLDivElement>(null);
   const gameRef = useRef<Game | null>(null);
@@ -183,25 +191,29 @@ function App() {
   const mobilePanelCloseTimerRef = useRef<ReturnType<typeof window.setTimeout> | null>(null);
 
   const [economy, setEconomy] = useState<EconomyState>({
-    money: 3500,
-    ticketPrice: 2,
+    money: STARTING_MONEY,
+    ticketPrice: DEFAULT_TICKET_PRICE,
     totalVisitors: 0,
     activeVisitors: 0,
-    parkRating: 10,
-    averageHappiness: 10,
+    parkRating: 0,
+    averageHappiness: 50,
     dailyIncome: 0,
     dailyExpenses: 0,
     maintenancePerMinute: 0,
+    fairTicketPrice: DEFAULT_TICKET_PRICE,
+    incomePerMinute: 0,
+    expensesPerMinute: 0,
     netProfit: 0,
     isOpen: true
   });
+  const [gameSpeed, setGameSpeed] = useState<GameSpeed>(1);
   const [showBuildMenu, setShowBuildMenu] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [selectedBuilding, setSelectedBuilding] = useState<SelectedBuildingInfo | null>(null);
   const [buildRotation, setBuildRotation] = useState(0);
   const [isPlacing, setIsPlacing] = useState(false);
   // Pre-populate with initial unlocked buildings so they show in the build
-  // menu immediately â€" the ResearchSystem fires its first notify() before
+  // menu immediately — the ResearchSystem fires its first notify() before
   const [researchState, setResearchState] = useState<ResearchState>(() => ({
     unlocked: [...INITIAL_UNLOCKED_BUILDINGS],
     completed: [],
@@ -259,6 +271,8 @@ function App() {
 
     const { events } = game;
     events.on('economyUpdate', state => setEconomy(state));
+    events.on('speedChange', speed => setGameSpeed(speed));
+    setGameSpeed(game.getSpeed());
     events.on('buildingSelected', info => {
       setSelectedBuilding(info);
       if (info !== null) setShowBuildMenu(false);
@@ -286,12 +300,12 @@ function App() {
 
     events.on('challengeCompleted', challenge => {
       const celebrationIds: Record<string, { title: string; sub: string }> = {
-        challenge_first_ride:   { title: 'ðŸŽ¡ FIRST RIDE OPEN!',      sub: 'The crowds are flooding in!' },
-        challenge_three_rides:  { title: 'ðŸŽ¢ THRILL PARK UNLOCKED!',  sub: 'Three rides â€" fear is your product.' },
-        challenge_rating:       { title: 'â­ FIVE-STAR NIGHTMARE!',   sub: 'The park is legendary.' },
-        challenge_visitors_150: { title: 'ðŸ’€ THOUSAND SCREAMS!',     sub: 'Your park is a phenomenon.' },
+        challenge_first_ride:   { title: '🎡 FIRST RIDE OPEN!',      sub: 'The crowds are flooding in!' },
+        challenge_three_rides:  { title: '🎢 THRILL PARK UNLOCKED!',  sub: 'Three rides — fear is your product.' },
+        challenge_rating_85:    { title: '⭐ FIVE-STAR NIGHTMARE!',   sub: 'The park is legendary.' },
+        challenge_visitors_200: { title: '💀 HAUNTED EMPIRE!',       sub: 'Your park is a phenomenon.' },
       };
-      const cel = celebrationIds[challenge.id] || { title: `ðŸŽ¯ ${challenge.title.toUpperCase()}`, sub: challenge.description };
+      const cel = celebrationIds[challenge.id] || { title: `🎯 ${challenge.title.toUpperCase()}`, sub: challenge.description };
       setCelebration({ ...cel, reward: challenge.reward.money });
 
       confetti({
@@ -327,15 +341,14 @@ function App() {
     if (shouldPlayOpeningIntro) {
       setOpeningIntroActive(true);
       setOpeningIntroLoading(true);
+      // The screen stays black until the scene is loaded and warmed up, so
+      // shader compiles and texture uploads never land on a visible frame.
+      // The timeout only guards against a stalled download.
       Promise.race([
-        game.waitForOpeningVisuals(),
-        new Promise<void>(resolve => window.setTimeout(resolve, 400)),
+        game.prepareOpeningVisuals().catch(() => undefined),
+        new Promise<void>(resolve => window.setTimeout(resolve, OPENING_VISUALS_TIMEOUT_MS)),
       ]).then(() => {
         if (gameRef.current !== game) return;
-        setOpeningIntroLoading(false);
-        window.setTimeout(() => {
-          if (gameRef.current === game) setMenuTransitioning(false);
-        }, 260);
         game.playOpeningIntro(() => {
           setOpeningIntroActive(false);
           setOpeningIntroLoading(false);
@@ -343,6 +356,15 @@ function App() {
           setGuideLines(undefined);
           setShowGuide(true);
         });
+        // Let two frames render from the intro's first camera pose before the
+        // reveal: that view's buffers upload while the screen is still covered.
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          if (gameRef.current !== game) return;
+          setOpeningIntroLoading(false);
+          window.setTimeout(() => {
+            if (gameRef.current === game) setMenuTransitioning(false);
+          }, 260);
+        }));
       });
     } else {
       setMenuTransitioning(false);
@@ -436,7 +458,7 @@ function App() {
   };
 
   const handleTicketCommit = () => {
-    const clamped = Math.max(0, Math.min(50, Math.round(localTicketPrice)));
+    const clamped = Math.max(0, Math.min(MAX_TICKET_PRICE, Math.round(localTicketPrice)));
     setLocalTicketPrice(clamped);
     gameRef.current?.setTicketPrice(clamped);
   };
@@ -699,7 +721,7 @@ function App() {
                   transition={{ delay: 0.65, duration: 0.85, ease: 'easeOut' }}
                 >
                   <span className="px-opening-intro__kicker">THE GATE KEEPER IS WAITING FOR YOU</span>
-                  <span className="px-opening-intro__title">THEME PARK SPOOKY IS OPENING</span>
+                  <span className="px-opening-intro__title">{GAME_TITLE.toUpperCase()} IS OPENING</span>
                 </motion.div>
               </>
             )}
@@ -707,7 +729,14 @@ function App() {
         )}
       </AnimatePresence>
 
-      {shouldShowHud && <HUD economy={economy} hideMoney={showParkPanel} lockCollapsed={isMobile && guideVisible} />}
+      {shouldShowHud && <HUD
+        economy={economy}
+        hideMoney={showParkPanel}
+        lockCollapsed={isMobile && guideVisible}
+        speed={gameSpeed}
+        onSpeedChange={speed => gameRef.current?.setSpeed(speed)}
+        onTogglePause={() => gameRef.current?.togglePause()}
+      />}
 
       <AnimatePresence>
         {guideVisible && (
@@ -723,7 +752,6 @@ function App() {
         )}
       </AnimatePresence>
 
-      {/* â"€â"€ Desktop side tabs â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€ */}
       {/* ── Desktop icon dock ──────────────────────────────────────────── */}
       {!openingIntroActive && <div className="px-icon-dock">
         <button
@@ -837,7 +865,7 @@ function App() {
         )}
       </AnimatePresence>
 
-      {/* â"€â"€ Mobile bottom nav â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€ */}
+      {/* ── Mobile bottom nav ───────────────────────────────────────── */}
       {!openingIntroActive && isMobile && (
         <div style={{ position: 'fixed', bottom: 0, left: 0, right: 0, zIndex: 95 }}>
           {/* Active panel — fullscreen on mobile */}
@@ -1103,7 +1131,7 @@ function App() {
                 </span>
                 <div style={{ display: 'flex', gap: 6 }}>
                   {activeBuildDefinition.type === BuildingType.PATH && (
-                    <button className="px-btn px-btn--danger" style={{ padding: '8px 14px' }} onClick={() => handleSelectBuilding({ type: BuildingType.DELETE, name: 'Banish', description: 'Remove a path', cost: 0, icon: 'ðŸ—‘ï¸' })}>
+                    <button className="px-btn px-btn--danger" style={{ padding: '8px 14px' }} onClick={() => handleSelectBuilding({ type: BuildingType.DELETE, name: 'Banish', description: 'Remove a path', cost: 0, icon: '🗑️' })}>
                       <Trash2 size={16} />
                     </button>
                   )}

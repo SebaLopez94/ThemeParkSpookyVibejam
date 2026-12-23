@@ -20,31 +20,16 @@ import {
 } from '../types';
 import { GridHelper } from '../utils/GridHelper';
 import { PathfindingSystem } from './PathfindingSystem';
+import { getMaintenanceChargePerInterval } from '../data/buildingEconomy';
+import { RATING_SCENERY_MAX, RATING_VARIETY_MAX } from '../data/simulation';
 
-// ---------------------------------------------------------------------------
-// Maintenance cost tables — module-level constants so they are never
-// re-allocated inside getMaintenanceChargePerInterval(), which is called
-// every frame from Game.update().
-// ---------------------------------------------------------------------------
-const RIDE_MAINTENANCE: Record<RideType, number> = {
-  [RideType.CAROUSEL]:        4,
-  [RideType.FERRIS_WHEEL]:    6,
-  [RideType.ROLLER_COASTER]: 10,
-  [RideType.HAUNTED_HOUSE]:   7,
-  [RideType.PIRATE_SHIP]:     7,
-  [RideType.KRAKEN_RIDE]:     9,
-  [RideType.INFERNAL_TOWER]:  8,
-};
-
-const SHOP_MAINTENANCE: Record<ShopType, number> = {
-  [ShopType.FOOD_STALL]:  3,
-  [ShopType.DRINK_STAND]: 2,
-  [ShopType.GIFT_SHOP]:   3,
-};
-
-const SERVICE_MAINTENANCE: Record<ServiceType, number> = {
-  [ServiceType.RESTROOM]: 3,
-};
+/** Rating points for each distinct ride type, shop type and service type in the park. */
+const VARIETY_POINTS_PER_RIDE_TYPE = 2.5;
+const VARIETY_POINTS_PER_SHOP_TYPE = 1.5;
+const VARIETY_POINTS_PER_SERVICE_TYPE = 3;
+/** Decoration appeal a park needs for full scenery marks: a base plus some per facility. */
+const SCENERY_APPEAL_BASE = 6;
+const SCENERY_APPEAL_PER_FACILITY = 2.5;
 
 export class BuildingSystem {
   private scene: THREE.Scene;
@@ -74,6 +59,8 @@ export class BuildingSystem {
    * lookup; the value only changes on user interaction, never during simulation.
    */
   private maintenanceCache: number | null = null;
+  /** Cached rating inputs — invalidated together with the maintenance total. */
+  private varietyScoreCache: number | null = null;
 
   /**
    * Single merged Mesh that represents ALL path tiles.
@@ -125,6 +112,12 @@ export class BuildingSystem {
       this.pathMergedMesh.position.set(0, 0, 0);
       this.scene.add(this.pathMergedMesh);
     }
+  }
+
+  /** Call whenever a ride, shop, service or decoration is added or removed. */
+  private invalidateFacilityCaches(): void {
+    this.maintenanceCache = null;
+    this.varietyScoreCache = null;
   }
 
   private getRideFootprintCells(anchor: GridPosition, rideType: RideType): GridPosition[] {
@@ -228,7 +221,7 @@ export class BuildingSystem {
     footprintCells.forEach(cell => this.occupiedCells.set(GridHelper.getGridKey(cell), anchorKey));
     this.scene.add(ride.mesh);
     this.ridesCache = null;
-    this.maintenanceCache = null;
+    this.invalidateFacilityCaches();
 
     return ride;
   }
@@ -250,7 +243,7 @@ export class BuildingSystem {
       this.scene.add(shop.mesh);
     }
     this.shopsCache = null;
-    this.maintenanceCache = null;
+    this.invalidateFacilityCaches();
 
     return shop;
   }
@@ -272,7 +265,7 @@ export class BuildingSystem {
       this.scene.add(service.mesh);
     }
     this.servicesCache = null;
-    this.maintenanceCache = null;
+    this.invalidateFacilityCaches();
 
     return service;
   }
@@ -293,7 +286,7 @@ export class BuildingSystem {
       this.scene.add(decoration.mesh);
     }
     this.decorationsCache = null;
-    this.maintenanceCache = null;
+    this.invalidateFacilityCaches();
     this.decorationAppealCache = null;
     this.decorationBonusCache.clear();
     this.hygienesBonusCache.clear();
@@ -339,7 +332,7 @@ export class BuildingSystem {
       ride.dispose();
       this.rides.delete(anchorKey);
       this.ridesCache = null;
-      this.maintenanceCache = null;
+      this.invalidateFacilityCaches();
       return true;
     }
 
@@ -354,7 +347,7 @@ export class BuildingSystem {
       shop.dispose();
       this.shops.delete(anchorKey);
       this.shopsCache = null;
-      this.maintenanceCache = null;
+      this.invalidateFacilityCaches();
       return true;
     }
 
@@ -369,7 +362,7 @@ export class BuildingSystem {
       service.dispose();
       this.services.delete(anchorKey);
       this.servicesCache = null;
-      this.maintenanceCache = null;
+      this.invalidateFacilityCaches();
       return true;
     }
 
@@ -384,7 +377,7 @@ export class BuildingSystem {
       decoration.dispose();
       this.decorations.delete(anchorKey);
       this.decorationsCache = null;
-      this.maintenanceCache = null;
+      this.invalidateFacilityCaches();
       this.decorationAppealCache = null;
       this.decorationBonusCache.clear();
       this.hygienesBonusCache.clear();
@@ -474,14 +467,11 @@ export class BuildingSystem {
     if (this.maintenanceCache !== null) return this.maintenanceCache;
 
     let total = 0;
-    this.rides.forEach(ride => { total += RIDE_MAINTENANCE[ride.data.rideType]; });
-    this.shops.forEach(shop => { total += SHOP_MAINTENANCE[shop.data.shopType]; });
-    this.services.forEach(service => { total += SERVICE_MAINTENANCE[service.data.serviceType]; });
+    this.rides.forEach(ride => { total += getMaintenanceChargePerInterval(BuildingType.RIDE, ride.data.rideType); });
+    this.shops.forEach(shop => { total += getMaintenanceChargePerInterval(BuildingType.SHOP, shop.data.shopType); });
+    this.services.forEach(service => { total += getMaintenanceChargePerInterval(BuildingType.SERVICE, service.data.serviceType); });
     this.decorations.forEach(decoration => {
-      if (
-        decoration.data.decorationType === DecorationType.LANTERN ||
-        decoration.data.decorationType === DecorationType.TRASH_CUBE
-      ) total += 1;
+      total += getMaintenanceChargePerInterval(BuildingType.DECORATION, decoration.data.decorationType);
     });
 
     this.maintenanceCache = total;
@@ -518,8 +508,38 @@ export class BuildingSystem {
     };
   }
 
-  public getFacilityScore(): number {
-    return this.rides.size * 4 + this.shops.size * 3 + this.services.size * 3 + this.decorations.size * 2 + this.paths.size;
+  /**
+   * Rating points for variety: each distinct ride, shop and service type counts
+   * once, so a second copy of a ride adds capacity but not rating. Paths and
+   * decorations do not count here.
+   */
+  public getVarietyScore(): number {
+    if (this.varietyScoreCache !== null) return this.varietyScoreCache;
+
+    const rideTypes = new Set<RideType>();
+    const shopTypes = new Set<ShopType>();
+    const serviceTypes = new Set<ServiceType>();
+    this.rides.forEach(ride => rideTypes.add(ride.data.rideType));
+    this.shops.forEach(shop => shopTypes.add(shop.data.shopType));
+    this.services.forEach(service => serviceTypes.add(service.data.serviceType));
+
+    this.varietyScoreCache = Math.min(
+      RATING_VARIETY_MAX,
+      rideTypes.size * VARIETY_POINTS_PER_RIDE_TYPE +
+        shopTypes.size * VARIETY_POINTS_PER_SHOP_TYPE +
+        serviceTypes.size * VARIETY_POINTS_PER_SERVICE_TYPE
+    );
+    return this.varietyScoreCache;
+  }
+
+  /**
+   * Rating points for scenery. The appeal needed for full marks grows with the
+   * number of facilities, so a bigger park has to keep decorating.
+   */
+  public getSceneryScore(): number {
+    const facilities = this.rides.size + this.shops.size + this.services.size;
+    const appealNeeded = SCENERY_APPEAL_BASE + SCENERY_APPEAL_PER_FACILITY * facilities;
+    return Math.min(RATING_SCENERY_MAX, (this.getDecorationAppeal() / appealNeeded) * RATING_SCENERY_MAX);
   }
 
   public getDecorationAppeal(): number {
@@ -621,7 +641,7 @@ export class BuildingSystem {
     this.staticBuildingInstancing.dispose();
     this.decorations.clear();
     this.decorationsCache = null;
-    this.maintenanceCache = null;
+    this.invalidateFacilityCaches();
     this.decorationAppealCache = null;
     this.decorationBonusCache.clear();
     this.hygienesBonusCache.clear();

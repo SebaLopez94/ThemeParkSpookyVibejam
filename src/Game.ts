@@ -7,9 +7,12 @@ import { MouseController } from './input/MouseController';
 import { ChallengeSystem } from './systems/ChallengeSystem';
 import { BuildingSystem } from './systems/BuildingSystem';
 import { EconomySystem } from './systems/EconomySystem';
-import { PathfindingSystem } from './systems/PathfindingSystem';
 import { ResearchSystem } from './systems/ResearchSystem';
 import { VisitorSystem } from './systems/VisitorSystem';
+import { ParkSimulation } from './systems/ParkSimulation';
+import { GameAudio } from './audio/GameAudio';
+import { ConstructionEffects } from './effects/ConstructionEffects';
+import { validateSaveData } from './save/SaveValidator';
 import { Decoration } from './entities/Decoration';
 import { Service } from './entities/Service';
 import { Shop } from './entities/Shop';
@@ -22,12 +25,13 @@ import {
   disposeBuildingGLTFCache,
   loadBuildingGLTF,
   gameLoadingManager,
-  preloadBuildingGLTF,
-  sharedAudioLoader
+  preloadBuildingGLTF
 } from './core/AssetLoader';
 import { lanternPool } from './utils/LanternPool';
 import { getMaintenancePerMinute } from './data/buildingEconomy';
 import { INITIAL_UNLOCKED_BUILDINGS } from './data/buildings';
+import { MAX_RIDE_FUN_FACTOR } from './data/rides';
+import { GAME_SPEEDS, GameSpeed, SELL_REFUND_RATIO } from './data/simulation';
 import {
   BUILDING_DISPLAY,
   BuildingDefinition,
@@ -42,39 +46,10 @@ import {
   RideType,
   RIDE_SIZES,
   SaveGameData,
-  SavedBuildingsData,
-  SavedDecorationEntry,
-  SavedEconomyData,
-  SavedPathEntry,
-  SavedRideEntry,
-  SavedServiceEntry,
-  SavedShopEntry,
   SelectedBuildingInfo,
   ServiceType,
   ShopType
 } from './types';
-
-interface AudioTrack {
-  audio: THREE.Audio;
-  baseVolume: number;
-  loop: boolean;
-}
-
-interface ConstructionParticle {
-  offset: THREE.Vector3;
-  velocity: THREE.Vector3;
-  scale: number;
-  spin: THREE.Vector3;
-}
-
-interface ConstructionBurst {
-  group: THREE.Group;
-  dust: THREE.InstancedMesh;
-  dustMaterial: THREE.MeshBasicMaterial;
-  dustParticles: ConstructionParticle[];
-  elapsed: number;
-  duration: number;
-}
 
 export interface GameEvents {
   economyUpdate: EconomyState;
@@ -90,10 +65,11 @@ export interface GameEvents {
   /** Fires once when all queued startup assets complete. */
   assetsLoaded: void;
   newThought: import('./types').FeedMessage;
+  /** The simulation speed changed (0 = paused). */
+  speedChange: GameSpeed;
 }
 
 export class Game {
-  private static readonly SAVE_VERSION = 1;
   private static readonly DEFAULT_ENTRANCE_PATH_COUNT = 14;
   private static readonly DESKTOP_TARGET_FPS = 60;
   private static readonly MOBILE_TARGET_FPS = 30;
@@ -101,28 +77,26 @@ export class Game {
   private lastHoveredBuildingId: SelectedBuildingInfo['id'] | null = null;
   private renderer: GameRenderer;
   private gameLoop: GameLoop;
+  /** The simulated park. Game renders it and forwards player actions to it. */
+  private readonly park: ParkSimulation;
+  // Shortcuts to the park's systems.
   private buildingSystem: BuildingSystem;
   private economySystem: EconomySystem;
-  private pathfindingSystem: PathfindingSystem;
   private visitorSystem: VisitorSystem;
   private researchSystem: ResearchSystem;
   private challengeSystem: ChallengeSystem;
+  /** Park seconds simulated per real second. 0 pauses the park; building still works. */
+  private timeScale: GameSpeed = 1;
+  /** Speed to return to when unpausing. */
+  private speedBeforePause: GameSpeed = 1;
   private mouseController: MouseController;
   private cameraController: CameraController;
-  private readonly audioListener: THREE.AudioListener;
-  private readonly loopTracks: AudioTrack[] = [];
-  private readonly windTrack: { audio: THREE.Audio; baseVolume: number; nextTime: number };
-  private readonly ambience1Track: { audio: THREE.Audio; baseVolume: number; nextTime: number };
-  private readonly ambience2Track: { audio: THREE.Audio; baseVolume: number; nextTime: number };
-  private ambience2StartTimer: ReturnType<typeof window.setTimeout> | null = null;
+  private readonly audio: GameAudio;
+  private readonly constructionEffects: ConstructionEffects;
   private readonly assetWarmupTimers: ReturnType<typeof window.setTimeout>[] = [];
   private readonly assetWarmupIdleHandles: number[] = [];
   private readonly warmedAssetPaths = new Set<string>();
   private shaderWarmupScheduled = false;
-  private readonly thunderTrack: { audio: THREE.Audio; baseVolume: number; nextTime: number };
-  private readonly challengeTrack: { audio: THREE.Audio; baseVolume: number };
-  private readonly buildTrack: { audio: THREE.Audio; baseVolume: number };
-  private isMuted = false;
   private controlsLocked = false;
   private openingIntro:
     | {
@@ -136,11 +110,6 @@ export class Game {
         lightningFired: boolean;
       }
     | null = null;
-  private readonly audioResumeEvents: Array<keyof WindowEventMap> = ['click', 'keydown', 'touchstart', 'touchend', 'pointerdown'];
-  private readonly audioResumeHandler = (): void => {
-    void this.ensureAudioRunning();
-  };
-
   // Preview group holds both the footprint indicator and the GLB ghost model
   private previewGroup: THREE.Group | null = null;
   private previewFloorMesh: THREE.Mesh | null = null;
@@ -165,9 +134,6 @@ export class Game {
   private readonly previewEdgeRedMat  = new THREE.LineBasicMaterial({ color: 0xff3355 });
   private previewWidth = 1;
   private previewHeight = 1;
-  private readonly constructionBursts: ConstructionBurst[] = [];
-  private readonly constructionDustGeo = new THREE.SphereGeometry(1, 6, 4);
-  private readonly constructionMatrixObject = new THREE.Object3D();
 
   private static readonly MODEL_PATHS: Partial<Record<string, string>> = {
     [RideType.CAROUSEL]:         '/models/carusel.glb',
@@ -213,12 +179,9 @@ export class Game {
   /** Last grid cell placed during a path drag — used to fill gaps on mobile. */
   private movingBuilding: SelectedBuildingInfo | null = null;
   private buildRotation = 0;
-  private ratingUpdateTimer = 0;
-  private maintenanceUpdateTimer = 0;
   private challengeRewardTimer = 0;
   private readonly challengeRewardQueue: string[] = [];
-  private readonly RATING_UPDATE_INTERVAL = 1;
-  private readonly MAINTENANCE_UPDATE_INTERVAL = 20;
+  /** Real seconds between reward celebrations, so they never stack on screen. */
   private readonly CHALLENGE_REWARD_SPACING = 4.25;
   /**
    * Shadow map throttle — re-render shadow map every N frames instead of every frame.
@@ -229,25 +192,6 @@ export class Game {
   private shadowFrameCounter = 0;
   private static readonly SHADOW_EVERY_N_FRAMES = 2;
 
-  /** Reused every frame — avoids allocating a new object literal on every update tick. */
-  private readonly simulationEntities = {
-    rides: [] as ReturnType<BuildingSystem['getRides']>,
-    shops: [] as ReturnType<BuildingSystem['getShops']>,
-    services: [] as ReturnType<BuildingSystem['getServices']>,
-    decorations: [] as ReturnType<BuildingSystem['getDecorations']>,
-    getLocalDecorationBonus: (pos: GridPosition) => {
-      void pos;
-      return 0;
-    },
-    getLocalHygieneBonus: (pos: GridPosition) => {
-      void pos;
-      return 0;
-    },
-    isOpen: false,
-    ticketPrice: 0,
-    parkRating: 0,
-  };
-
   // Selection highlight (shown when BuildingPanel is open).
   // Group + meshes are created once on first use and reused thereafter —
   // only their geometry data and position get updated on each selection.
@@ -255,6 +199,11 @@ export class Game {
   private selectionHighlightFill: THREE.Mesh | null = null;
   private selectionHighlightEdge: THREE.LineSegments | null = null;
   private selectionHighlightTime = 0;
+  /** Anchor cell of the ride whose panel is open, so its live status can be refreshed. */
+  private selectedCell: GridPosition | null = null;
+  private selectedRideStatus = '';
+  private selectedRideTimer = 0;
+  private static readonly SELECTED_RIDE_REFRESH_INTERVAL = 0.5;
   private readonly selectionFillMat = new THREE.MeshBasicMaterial({
     color: 0xfbbf24,
     transparent: true,
@@ -272,13 +221,6 @@ export class Game {
   private economyUiAccumulator = 0;
   private pendingEconomyState: EconomyState | null = null;
   private static readonly ECONOMY_UI_INTERVAL = 0.2;
-
-  // Happiness-crash park event
-  private happinessHistory: number[] = [];
-  private happinessCrashCooldown = 0;
-  private static readonly HAPPINESS_HISTORY_SIZE  = 10; // last 10 rating ticks (~10 s)
-  private static readonly HAPPINESS_CRASH_DELTA   = 12; // drop in points to trigger
-  private static readonly HAPPINESS_CRASH_COOLDOWN = 60; // seconds between events
 
   public readonly events = new EventBus<GameEvents>();
 
@@ -313,47 +255,36 @@ export class Game {
       isMobile() ? Game.MOBILE_TARGET_FPS : Game.DESKTOP_TARGET_FPS
     );
 
-    this.pathfindingSystem = new PathfindingSystem();
-    this.buildingSystem = new BuildingSystem(this.scene.scene, this.pathfindingSystem);
-    this.economySystem = new EconomySystem();
-    this.visitorSystem = new VisitorSystem(this.scene.scene, this.pathfindingSystem);
-    this.researchSystem = new ResearchSystem();
-    this.challengeSystem = new ChallengeSystem();
-
-    this.visitorSystem.onVisitorSpawn = () => this.economySystem.addVisitor();
-    this.visitorSystem.onVisitorRestoreSpawn = () => this.economySystem.addRestoredVisitor();
-    this.visitorSystem.onVisitorLeave = () => this.economySystem.removeVisitor();
-    this.visitorSystem.onVisitorSpend = amount => this.economySystem.addMoney(amount);
-    this.visitorSystem.onVisitorThought = thought => this.events.emit('newThought', thought);
-    this.visitorSystem.onParkWideEvent = event => this.events.emit('newThought', event);
-
-    // Wire up stable function references for simulationEntities — set once, reused every frame.
-    this.simulationEntities.getLocalDecorationBonus = pos => this.buildingSystem.getLocalDecorationBonus(pos);
-    this.simulationEntities.getLocalHygieneBonus = pos => this.buildingSystem.getLocalHygieneBonus(pos);
+    this.park = new ParkSimulation(this.scene.scene, {
+      onFeedMessage: message => this.events.emit('newThought', message),
+      onResearchComplete: () => this.showFloatingText('Research complete!', { x: 12, z: 12 }, '#facc15'),
+      onChallengeCompleted: challenge => this.queueChallengeReward(challenge.id),
+      onRideBreakdown: (ride, repairCost) => {
+        const name = BUILDING_DISPLAY[ride.rideType].name;
+        this.showFloatingText(`Repairs -$${repairCost}`, ride.accessCell, '#fb7185');
+        this.events.emit('newThought', {
+          id: Math.random().toString(36).substring(2, 9),
+          emoji: '🔧',
+          text: `${name} broke down. Repairs cost $${repairCost}.`,
+          timestamp: Date.now(),
+          kind: 'park_event',
+        });
+      },
+    });
+    this.buildingSystem = this.park.buildings;
+    this.economySystem = this.park.economy;
+    this.visitorSystem = this.park.visitors;
+    this.researchSystem = this.park.research;
+    this.challengeSystem = this.park.challenges;
 
     this.mouseController = new MouseController(this.scene.camera, this.renderer.renderer.domElement);
     this.cameraController = new CameraController(this.scene.camera);
 
-    this.audioListener = new THREE.AudioListener();
-    this.scene.camera.add(this.audioListener);
-
-    const makeAudio = () => new THREE.Audio(this.audioListener);
-    this.loopTracks = [
-      { audio: makeAudio(), baseVolume: 0.105, loop: true }, // background music
-      { audio: makeAudio(), baseVolume: 0.04, loop: true },  // night ambience
-      { audio: makeAudio(), baseVolume: 0.06, loop: true }, // rain ambience
-    ];
-    this.windTrack    = { audio: makeAudio(), baseVolume: 0.06, nextTime: Math.random() * 15 + 10 };
-    this.ambience1Track = { audio: makeAudio(), baseVolume: 0.09, nextTime: Math.random() * 10 + 12 };
-    this.ambience2Track = { audio: makeAudio(), baseVolume: 0.02, nextTime: Math.random() * 14 + 20 };
-    this.thunderTrack = { audio: makeAudio(), baseVolume: 0.105, nextTime: Math.random() * 16 + 18 };
-    this.challengeTrack = { audio: makeAudio(), baseVolume: 0.14 };
-    this.buildTrack = { audio: makeAudio(), baseVolume: 0.16 };
-    this.loadAudio();
+    this.audio = new GameAudio(this.scene.camera, this.renderer.renderer.domElement);
+    this.constructionEffects = new ConstructionEffects(this.scene.scene);
 
     this.setupMouseControls();
     this.setupWindowResize();
-    this.setupAudioResume();
     this.initializeEntrance();
 
     // Store unsubscribe handles so dispose() can cleanly detach listeners.
@@ -389,11 +320,7 @@ export class Game {
 
   private initializeEntrance(): void {
     // Extend the path further into the park instead of just the edge
-    for (let z = 18; z <= 24; z++) {
-      this.buildingSystem.placePath({ x: 12, z });
-      this.buildingSystem.placePath({ x: 13, z });
-    }
-    this.visitorSystem.setEntrancePosition({ x: 12, z: 24 });
+    this.park.layEntranceAvenue();
     this.renderer.invalidateShadowMap();
   }
 
@@ -439,143 +366,8 @@ export class Game {
     this.assetWarmupTimers.push(timer);
   }
 
-  private loadAudio(): void {
-    const filePaths = ['/audio/main_song.mp3', '/audio/night.mp3', '/audio/rain.mp3'];
-
-    filePaths.forEach((path, i) => {
-      const track = this.loopTracks[i];
-      sharedAudioLoader.load(path, buffer => {
-        track.audio.setBuffer(buffer);
-        track.audio.setLoop(true);
-        track.audio.setVolume(this.isMuted ? 0 : track.baseVolume);
-        if (this.audioListener.context.state === 'running') {
-          track.audio.play();
-        }
-      });
-    });
-
-    const loadOneShot = (path: string, track: { audio: THREE.Audio; baseVolume: number }) => {
-      sharedAudioLoader.load(path, buffer => {
-        track.audio.setBuffer(buffer);
-        track.audio.setLoop(false);
-        track.audio.setVolume(this.isMuted ? 0 : track.baseVolume);
-      });
-    };
-
-    const playAmbience2Delayed = () => {
-      if (this.ambience2StartTimer) window.clearTimeout(this.ambience2StartTimer);
-      this.ambience2StartTimer = window.setTimeout(() => {
-        this.ambience2StartTimer = null;
-        if (
-          !this.isMuted &&
-          this.ambience2Track.audio.buffer &&
-          !this.ambience2Track.audio.isPlaying &&
-          this.audioListener.context.state === 'running'
-        ) {
-          this.ambience2Track.audio.play();
-        }
-      }, 15000);
-    };
-
-    const loadLoop = (path: string, track: { audio: THREE.Audio; baseVolume: number }, delayedStart = false) => {
-      sharedAudioLoader.load(path, buffer => {
-        track.audio.setBuffer(buffer);
-        track.audio.setLoop(true);
-        track.audio.setVolume(this.isMuted ? 0 : track.baseVolume);
-        if (delayedStart) {
-          if (this.audioListener.context.state === 'running') playAmbience2Delayed();
-        } else if (this.audioListener.context.state === 'running') {
-          track.audio.play();
-        }
-      });
-    };
-
-    loadOneShot('/audio/wind.mp3', this.windTrack);
-    loadOneShot('/audio/ambience1.mp3', this.ambience1Track);
-    loadLoop('/audio/ambience2.mp3', this.ambience2Track, true);
-    loadOneShot('/audio/thunder.mp3', this.thunderTrack);
-    loadOneShot('/audio/challenges.mp3', this.challengeTrack);
-    loadOneShot('/audio/build.mp3', this.buildTrack);
-  }
-
   public setMuted(muted: boolean): void {
-    this.isMuted = muted;
-
-    for (const track of this.loopTracks) {
-      track.audio.setVolume(muted ? 0 : track.baseVolume);
-    }
-    for (const oneShot of [this.windTrack, this.ambience1Track, this.ambience2Track, this.thunderTrack]) {
-      oneShot.audio.setVolume(muted ? 0 : oneShot.baseVolume);
-    }
-    for (const oneShot of [this.challengeTrack, this.buildTrack]) {
-      oneShot.audio.setVolume(muted ? 0 : oneShot.baseVolume);
-    }
-
-    if (!muted) void this.ensureAudioRunning();
-  }
-
-  private async ensureAudioRunning(): Promise<void> {
-    const ctx = this.audioListener.context;
-    if (ctx.state !== 'running') {
-      try { await ctx.resume(); } catch { return; }
-    }
-
-    if (this.isMuted) return;
-
-    const tryStart = (audio: THREE.Audio): void => {
-      if (!audio.buffer || audio.isPlaying) return;
-      try { audio.play(); } catch { /* mobile may reject before next gesture */ }
-    };
-
-    for (const track of this.loopTracks) tryStart(track.audio);
-    if (this.ambience2Track.audio.buffer && !this.ambience2Track.audio.isPlaying && !this.ambience2StartTimer) {
-      this.ambience2StartTimer = window.setTimeout(() => {
-        this.ambience2StartTimer = null;
-        if (!this.isMuted && this.ambience2Track.audio.buffer && !this.ambience2Track.audio.isPlaying) {
-          try { this.ambience2Track.audio.play(); } catch { /* ignored */ }
-        }
-      }, 15000);
-    }
-
-    const allLoopReady = this.loopTracks.every(t => !t.audio.buffer || t.audio.isPlaying);
-    if (allLoopReady) this.teardownAudioResume();
-  }
-
-  private tickOneShotAudio(
-    track: { audio: THREE.Audio; nextTime: number },
-    deltaTime: number,
-    [minInterval, spread]: [number, number]
-  ): void {
-    if (!track.audio.buffer || this.isMuted) return;
-    track.nextTime -= deltaTime;
-    if (track.nextTime <= 0) {
-      if (!track.audio.isPlaying && this.audioListener.context.state === 'running') {
-        track.audio.play();
-      }
-      track.nextTime = minInterval + Math.random() * spread;
-    }
-  }
-
-  private playInstantOneShot(track: { audio: THREE.Audio }): void {
-    if (this.isMuted || !track.audio.buffer || this.audioListener.context.state !== 'running') return;
-    if (track.audio.isPlaying) {
-      track.audio.stop();
-    }
-    track.audio.play();
-  }
-
-  private setupAudioResume(): void {
-    this.audioResumeEvents.forEach(ev => {
-      window.addEventListener(ev, this.audioResumeHandler, { capture: true });
-      this.renderer.renderer.domElement.addEventListener(ev, this.audioResumeHandler, { capture: true });
-    });
-  }
-
-  private teardownAudioResume(): void {
-    this.audioResumeEvents.forEach(ev => {
-      window.removeEventListener(ev, this.audioResumeHandler, { capture: true });
-      this.renderer.renderer.domElement.removeEventListener(ev, this.audioResumeHandler, { capture: true });
-    });
+    this.audio.setMuted(muted);
   }
 
   private setupMouseControls(): void {
@@ -622,6 +414,16 @@ export class Game {
 
   private keyHandler = (event: KeyboardEvent): void => {
     if (this.controlsLocked) return;
+    // Typing a price must not rotate the camera or pause the park.
+    const target = event.target;
+    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return;
+
+    if (event.code === 'Space') {
+      event.preventDefault();
+      this.togglePause();
+    } else if (event.key === '1' || event.key === '2' || event.key === '3') {
+      this.setSpeed(Number(event.key) as GameSpeed);
+    }
     if ((event.key === 'r' || event.key === 'R') && this.selectedBuilding) {
       this.rotateBuild(1);
     }
@@ -637,6 +439,24 @@ export class Game {
     this.buildRotation = (this.buildRotation + direction * Math.PI / 2 + Math.PI * 2) % (Math.PI * 2);
     this.events.emit('rotationChange', Math.round(this.buildRotation * 180 / Math.PI));
     this.updatePreview();
+  }
+
+  // ── Simulation speed ──────────────────────────────────────────────────────
+
+  public getSpeed(): GameSpeed {
+    return this.timeScale;
+  }
+
+  /** Sets how fast park time runs. `0` pauses the park. */
+  public setSpeed(speed: GameSpeed): void {
+    if (!GAME_SPEEDS.includes(speed) || speed === this.timeScale) return;
+    if (speed !== 0) this.speedBeforePause = speed;
+    this.timeScale = speed;
+    this.events.emit('speedChange', speed);
+  }
+
+  public togglePause(): void {
+    this.setSpeed(this.timeScale === 0 ? this.speedBeforePause : 0);
   }
 
   /** Rotate the active placement preview by 90° clockwise. Safe to call from UI. */
@@ -659,113 +479,43 @@ export class Game {
       return;
     }
 
-    const result = this.buildingSystem.getBuildingAtCell(position);
-    if (!result) {
+    const info = this.buildingInfoAtCell(position);
+    if (!info) {
       this.deselectBuilding();
       this.events.emit('buildingSelected', null);
       return;
     }
 
-    if ('ride' in result) {
-      const { id, rideType, price, cost, position: buildingPosition, quality, valueScore, funFactor, capacity } = result.ride.data;
-      const display = BUILDING_DISPLAY[rideType];
-      const size = RIDE_SIZES[rideType];
-      this.showSelectionHighlight(buildingPosition, size.width, size.height);
-      this.events.emit('buildingSelected', {
-        id,
-        buildingType: BuildingType.RIDE,
-        subType: rideType,
-        name: display.name,
-        icon: display.icon,
-        position: buildingPosition,
-        currentPrice: price,
-        buildCost: cost,
-        rotationY: result.ride.mesh.rotation.y,
-        quality,
-        valueScore,
-        maintenancePerMinute: getMaintenancePerMinute(BuildingType.RIDE, rideType),
-        effectSummary: `Joy +${funFactor}`,
-        statBars: Game.rideStatBars(funFactor),
-        capacity,
-        activeRiders: result.ride.data.ridersCount
-      });
+    const size = info.buildingType === BuildingType.RIDE
+      ? RIDE_SIZES[info.subType as RideType]
+      : { width: 1, height: 1 };
+    this.showSelectionHighlight(info.position, size.width, size.height);
+    this.selectedCell = info.buildingType === BuildingType.RIDE ? info.position : null;
+    this.selectedRideStatus = Game.rideStatusKey(info);
+    this.events.emit('buildingSelected', info);
+  }
+
+  /** Changes whenever what the panel shows about a ride's operation changes. */
+  private static rideStatusKey(info: SelectedBuildingInfo): string {
+    return `${info.ridePhase}|${info.activeRiders}|${info.queueLength}`;
+  }
+
+  /** Keeps the open panel of a selected ride current: queue, riders and status. */
+  private refreshSelectedRide(deltaTime: number): void {
+    if (!this.selectedCell) return;
+    this.selectedRideTimer += deltaTime;
+    if (this.selectedRideTimer < Game.SELECTED_RIDE_REFRESH_INTERVAL) return;
+    this.selectedRideTimer = 0;
+
+    const info = this.buildingInfoAtCell(this.selectedCell);
+    if (!info || info.buildingType !== BuildingType.RIDE) {
+      this.selectedCell = null;
       return;
     }
-
-    if ('shop' in result) {
-      const { id, shopType, price, cost, position: buildingPosition, quality, valueScore, satisfactionEffects } = result.shop.data;
-      const display = BUILDING_DISPLAY[shopType];
-      const effectSummary = Object.entries(satisfactionEffects)
-        .map(([need, value]) => `${need} +${value}`)
-        .join(', ');
-      this.showSelectionHighlight(buildingPosition, 1, 1);
-      this.events.emit('buildingSelected', {
-        id,
-        buildingType: BuildingType.SHOP,
-        subType: shopType,
-        name: display.name,
-        icon: display.icon,
-        position: buildingPosition,
-        currentPrice: price,
-        buildCost: cost,
-        rotationY: result.shop.mesh.rotation.y,
-        quality,
-        valueScore,
-        maintenancePerMinute: getMaintenancePerMinute(BuildingType.SHOP, shopType),
-        effectSummary,
-        statBars: Game.shopStatBars(satisfactionEffects as Record<string, number>)
-      });
-      return;
-    }
-
-    if ('service' in result) {
-      const { id, serviceType, price, cost, position: buildingPosition, quality, valueScore, satisfactionEffects } = result.service.data;
-      const display = BUILDING_DISPLAY[serviceType];
-      const effectSummary = Object.entries(satisfactionEffects)
-        .map(([need, value]) => `${need} +${value}`)
-        .join(', ');
-      this.showSelectionHighlight(buildingPosition, 1, 1);
-      this.events.emit('buildingSelected', {
-        id,
-        buildingType: BuildingType.SERVICE,
-        subType: serviceType,
-        name: display.name,
-        icon: display.icon,
-        position: buildingPosition,
-        currentPrice: price,
-        buildCost: cost,
-        rotationY: result.service.mesh.rotation.y,
-        quality,
-        valueScore,
-        maintenancePerMinute: getMaintenancePerMinute(BuildingType.SERVICE, serviceType),
-        effectSummary,
-        statBars: Game.shopStatBars(satisfactionEffects as Record<string, number>)
-      });
-      return;
-    }
-
-    const { id, decorationType, cost, position: buildingPosition, quality, valueScore, appealBonus, appealRadius, hygieneBonus, hygieneRadius } = result.decoration.data;
-    const display = BUILDING_DISPLAY[decorationType];
-    const effectSummary = hygieneBonus
-      ? `Appeal +${appealBonus}, hygiene +${hygieneBonus}`
-      : `Appeal +${appealBonus} within ${appealRadius} tiles`;
-    this.showSelectionHighlight(buildingPosition, 1, 1);
-    this.events.emit('buildingSelected', {
-      id,
-      buildingType: BuildingType.DECORATION,
-      subType: decorationType,
-      name: display.name,
-      icon: display.icon,
-      position: buildingPosition,
-      currentPrice: null,
-      buildCost: cost,
-      rotationY: result.decoration.mesh.rotation.y,
-      quality,
-      valueScore,
-      maintenancePerMinute: getMaintenancePerMinute(BuildingType.DECORATION, decorationType),
-      effectSummary: hygieneRadius ? `${effectSummary} within ${hygieneRadius} tiles` : effectSummary,
-      statBars: Game.decorationStatBars(appealBonus, hygieneBonus)
-    });
+    const status = Game.rideStatusKey(info);
+    if (status === this.selectedRideStatus) return;
+    this.selectedRideStatus = status;
+    this.events.emit('buildingSelected', info);
   }
 
   // ── Stat-bar helpers ──────────────────────────────────────────────────────
@@ -775,7 +525,7 @@ export class Game {
   }
 
   private static rideStatBars(funFactor: number): SelectedBuildingInfo['statBars'] {
-    return [{ label: 'FUN', filled: Game.dots(funFactor, 56) }];
+    return [{ label: 'FUN', filled: Game.dots(funFactor, MAX_RIDE_FUN_FACTOR) }];
   }
 
   private static shopStatBars(effects: Partial<Record<string, number>>): SelectedBuildingInfo['statBars'] {
@@ -814,13 +564,13 @@ export class Game {
     if (!result) return null;
 
     if ('ride' in result) {
-      const { id, rideType, price, cost, position: p, quality, valueScore, funFactor, capacity, queue } = result.ride.data;
+      const { id, rideType, price, cost, position: p, quality, valueScore, funFactor, capacity, queue, phase, duration } = result.ride.data;
       const display = BUILDING_DISPLAY[rideType];
       return { id, buildingType: BuildingType.RIDE, subType: rideType, name: display.name, icon: display.icon,
         position: p, currentPrice: price, buildCost: cost, rotationY: result.ride.mesh.rotation.y,
         quality, valueScore, maintenancePerMinute: getMaintenancePerMinute(BuildingType.RIDE, rideType),
         effectSummary: `Joy +${funFactor}`, statBars: Game.rideStatBars(funFactor), capacity,
-        activeRiders: result.ride.data.ridersCount };
+        activeRiders: result.ride.data.ridersCount, queueLength: queue.length, ridePhase: phase, rideDuration: duration };
     }
     if ('shop' in result) {
       const { id, shopType, price, cost, position: p, quality, valueScore, satisfactionEffects } = result.shop.data;
@@ -885,8 +635,8 @@ export class Game {
       this.renderer.invalidateShadowMap();
       const placedType = this.selectedBuilding.type;
       const placedSubType = this.selectedBuilding.subType as PlaceableBuildingKind | undefined;
-      this.spawnConstructionBurst(position, placedType, placedSubType);
-      this.playInstantOneShot(this.buildTrack);
+      this.constructionEffects.spawn(position, placedType, placedSubType);
+      this.audio.playBuild();
       // Suppress hover tooltip briefly so it doesn't pop on the just-placed building
       this._hoverAllowedAt = Date.now() + 700;
       this.emitBuildingHovered(null);
@@ -941,6 +691,12 @@ export class Game {
   }
 
   public deleteBuilding(position: GridPosition): void {
+    // Guests arrive and leave through the gate; without its path the park dies.
+    if (this.park.isGate(position)) {
+      this.showFloatingText('The gate path stays', position, '#fbbf24');
+      return;
+    }
+
     const result = this.buildingSystem.getBuildingAtCell(position);
     let cost = 0;
     if (result) {
@@ -953,9 +709,9 @@ export class Game {
     if (!this.buildingSystem.removeBuilding(position)) return;
 
     this.renderer.invalidateShadowMap();
-    const refund = cost <= 0 ? 0 : Math.floor(cost * 0.5);
+    const refund = cost <= 0 ? 0 : Math.floor(cost * SELL_REFUND_RATIO);
     if (refund > 0) {
-      this.economySystem.addMoney(refund);
+      this.economySystem.addFunds(refund);
       this.showFloatingText(`+$${refund}`, position, '#22c55e');
     }
     this.hideSelectionHighlight();
@@ -989,118 +745,6 @@ export class Game {
     ).finished.then(() => element.remove());
   }
 
-  private spawnConstructionBurst(position: GridPosition, type: BuildingType, subType?: PlaceableBuildingKind): void {
-    if (type === BuildingType.DELETE) return;
-
-    const size = type === BuildingType.RIDE && subType
-      ? RIDE_SIZES[subType as RideType] ?? { width: 1, height: 1 }
-      : { width: 1, height: 1 };
-    const worldPos = GridHelper.gridToWorld(position);
-    const centerX = worldPos.x + (size.width - 1) * GRID_SIZE / 2;
-    const centerZ = worldPos.z + (size.height - 1) * GRID_SIZE / 2;
-    const footprintW = size.width * GRID_SIZE;
-    const footprintH = size.height * GRID_SIZE;
-    const isPath = type === BuildingType.PATH;
-    const dustCount = isPath ? 8 : 18;
-
-    const dustMaterial = new THREE.MeshBasicMaterial({
-      color: 0x9b8066,
-      transparent: true,
-      opacity: 0.42,
-      depthWrite: false,
-    });
-    const dust = new THREE.InstancedMesh(this.constructionDustGeo, dustMaterial, dustCount);
-    dust.frustumCulled = false;
-
-    const makeParticles = (count: number): ConstructionParticle[] => {
-      const particles: ConstructionParticle[] = [];
-      for (let i = 0; i < count; i += 1) {
-        const angle = Math.random() * Math.PI * 2;
-        const radius = Math.random() * Math.max(footprintW, footprintH) * 0.42;
-        const outward = 0.35 + Math.random() * 0.75;
-        particles.push({
-          offset: new THREE.Vector3(
-            Math.cos(angle) * radius,
-            0.06 + Math.random() * 0.2,
-            Math.sin(angle) * radius
-          ),
-          velocity: new THREE.Vector3(
-            Math.cos(angle) * outward,
-            0.45 + Math.random() * 0.85,
-            Math.sin(angle) * outward
-          ),
-          scale: 0.16 + Math.random() * 0.16,
-          spin: new THREE.Vector3(Math.random() * 4, Math.random() * 5, Math.random() * 4),
-        });
-      }
-      return particles;
-    };
-
-    const burst: ConstructionBurst = {
-      group: new THREE.Group(),
-      dust,
-      dustMaterial,
-      dustParticles: makeParticles(dustCount),
-      elapsed: 0,
-      duration: isPath ? 0.55 : 0.85,
-    };
-    burst.group.position.set(centerX, 0.06, centerZ);
-    burst.group.add(dust);
-    this.scene.scene.add(burst.group);
-    this.constructionBursts.push(burst);
-    this.updateConstructionBurst(burst, 0);
-  }
-
-  private updateConstructionBursts(deltaTime: number): void {
-    for (let i = this.constructionBursts.length - 1; i >= 0; i -= 1) {
-      const burst = this.constructionBursts[i];
-      this.updateConstructionBurst(burst, deltaTime);
-      if (burst.elapsed < burst.duration) continue;
-
-      this.scene.scene.remove(burst.group);
-      burst.dustMaterial.dispose();
-      this.constructionBursts.splice(i, 1);
-    }
-  }
-
-  private updateConstructionBurst(burst: ConstructionBurst, deltaTime: number): void {
-    burst.elapsed = Math.min(burst.duration, burst.elapsed + deltaTime);
-    const t = burst.elapsed / burst.duration;
-    const fade = 1 - t;
-    burst.dustMaterial.opacity = 0.42 * fade;
-    this.updateConstructionParticleMesh(burst.dust, burst.dustParticles, burst.elapsed, 2.0, 1.4, false);
-  }
-
-  private updateConstructionParticleMesh(
-    mesh: THREE.InstancedMesh,
-    particles: ConstructionParticle[],
-    elapsed: number,
-    gravity: number,
-    scaleGrow: number,
-    spark: boolean
-  ): void {
-    for (let i = 0; i < particles.length; i += 1) {
-      const particle = particles[i];
-      this.constructionMatrixObject.position.set(
-        particle.offset.x + particle.velocity.x * elapsed,
-        particle.offset.y + particle.velocity.y * elapsed - gravity * elapsed * elapsed,
-        particle.offset.z + particle.velocity.z * elapsed
-      );
-      this.constructionMatrixObject.rotation.set(
-        particle.spin.x * elapsed,
-        particle.spin.y * elapsed,
-        particle.spin.z * elapsed
-      );
-      const scale = spark
-        ? Math.max(0.02, particle.scale * (1.15 - elapsed * 0.9))
-        : particle.scale * (1 + elapsed * scaleGrow);
-      this.constructionMatrixObject.scale.setScalar(scale);
-      this.constructionMatrixObject.updateMatrix();
-      mesh.setMatrixAt(i, this.constructionMatrixObject.matrix);
-    }
-    mesh.instanceMatrix.needsUpdate = true;
-  }
-
   public startMoveBuilding(info: SelectedBuildingInfo): void {
     this.buildingSystem.removeBuilding(info.position);
     this.movingBuilding = info;
@@ -1132,14 +776,7 @@ export class Game {
   }
 
   public exportSaveData(): SaveGameData {
-    return {
-      version: Game.SAVE_VERSION,
-      savedAt: new Date().toISOString(),
-      economy: this.economySystem.exportSaveData(),
-      research: this.researchSystem.getState(),
-      challenges: this.challengeSystem.getState(),
-      buildings: this.buildingSystem.exportSaveData()
-    };
+    return this.park.exportSaveData();
   }
 
   public hasUserBuiltContent(): boolean {
@@ -1152,7 +789,7 @@ export class Game {
   }
 
   public importSaveData(raw: unknown): void {
-    const save = this.validateSaveData(raw);
+    const save = validateSaveData(raw);
 
     this.cancelBuildMode();
     this.selectedBuilding = null;
@@ -1162,26 +799,11 @@ export class Game {
     this.events.emit('buildCancel', undefined as void);
     this.events.emit('buildingSelected', null);
 
-    this.ratingUpdateTimer = 0;
-    this.maintenanceUpdateTimer = 0;
     this.challengeRewardTimer = 0;
     this.challengeRewardQueue.length = 0;
 
-    this.visitorSystem.clear();
-    this.buildingSystem.clear();
-    this.researchSystem.reset();
-    this.challengeSystem.reset();
-    this.economySystem.reset();
-
-    this.restoreBuildings(save.buildings);
-    this.researchSystem.restoreSaveData(save.research);
-    this.challengeSystem.restoreSaveData(save.challenges);
-    this.economySystem.restoreSaveData(save.economy);
-    this.visitorSystem.scheduleRestoreVisitors(save.economy.activeVisitors);
-
-    const maintenance = this.buildingSystem.getMaintenanceChargePerInterval();
-    this.economySystem.setMaintenancePerMinute(maintenance * (60 / this.MAINTENANCE_UPDATE_INTERVAL));
-    this.economySystem.notify();
+    this.park.restoreSaveData(save);
+    this.renderer.invalidateShadowMap();
   }
 
   public getResearchNodes(): ResearchNode[] {
@@ -1391,6 +1013,7 @@ export class Game {
   }
 
   public deselectBuilding(): void {
+    this.selectedCell = null;
     this.hideSelectionHighlight();
   }
 
@@ -1470,347 +1093,12 @@ export class Game {
     return this.economySystem.canAfford(cost);
   }
 
-  private restoreBuildings(buildings: SavedBuildingsData): void {
-    buildings.paths.forEach(entry => {
-      const placed = this.buildingSystem.placePath(entry.position);
-      if (!placed) throw new Error(`Failed to restore path at ${entry.position.x},${entry.position.z}.`);
-    });
-
-    buildings.rides.forEach(entry => {
-      const placed = this.buildingSystem.placeRide(entry.position, entry.subType);
-      if (!placed) throw new Error(`Failed to restore ride at ${entry.position.x},${entry.position.z}.`);
-      placed.mesh.rotation.y = entry.rotationY ?? 0;
-      this.buildingSystem.updateBuildingPrice(entry.position, entry.price);
-    });
-
-    buildings.shops.forEach(entry => {
-      const placed = this.buildingSystem.placeShop(entry.position, entry.subType);
-      if (!placed) throw new Error(`Failed to restore shop at ${entry.position.x},${entry.position.z}.`);
-      placed.mesh.rotation.y = entry.rotationY ?? 0;
-      this.buildingSystem.refreshStaticBuildingVisual(placed);
-      this.buildingSystem.updateBuildingPrice(entry.position, entry.price);
-    });
-
-    buildings.services.forEach(entry => {
-      const placed = this.buildingSystem.placeService(entry.position, entry.subType);
-      if (!placed) throw new Error(`Failed to restore service at ${entry.position.x},${entry.position.z}.`);
-      placed.mesh.rotation.y = entry.rotationY ?? 0;
-      this.buildingSystem.refreshStaticBuildingVisual(placed);
-    });
-
-    buildings.decorations.forEach(entry => {
-      const placed = this.buildingSystem.placeDecoration(entry.position, entry.subType);
-      if (!placed) throw new Error(`Failed to restore decoration at ${entry.position.x},${entry.position.z}.`);
-      placed.mesh.rotation.y = entry.rotationY ?? 0;
-      this.buildingSystem.refreshDecorationVisual(placed);
-    });
-
-    this.renderer.invalidateShadowMap();
-  }
-
-  private validateSaveData(raw: unknown): SaveGameData {
-    if (!raw || typeof raw !== 'object') {
-      throw new Error('Save file is invalid.');
-    }
-
-    const save = raw as Partial<SaveGameData>;
-    if (save.version !== Game.SAVE_VERSION) {
-      throw new Error('Unsupported save version.');
-    }
-    if (typeof save.savedAt !== 'string' || !save.savedAt) {
-      throw new Error('Save file is missing a valid timestamp.');
-    }
-    if (!save.economy || !save.research || !save.challenges || !save.buildings) {
-      throw new Error('Save file is incomplete.');
-    }
-
-    const economy = this.validateEconomySave(save.economy);
-    const research = this.validateResearchSave(save.research);
-    const challenges = this.validateChallengesSave(save.challenges);
-    const buildings = this.validateBuildingsSave(save.buildings);
-
-    return {
-      version: Game.SAVE_VERSION,
-      savedAt: save.savedAt,
-      economy,
-      research,
-      challenges,
-      buildings
-    };
-  }
-
-  private validateEconomySave(raw: unknown): SavedEconomyData {
-    const value = raw as Partial<SavedEconomyData>;
-    const requiredNumbers: Array<keyof SavedEconomyData> = [
-      'money',
-      'ticketPrice',
-      'totalVisitors',
-      'activeVisitors',
-      'dailyIncome',
-      'dailyExpenses',
-      'netProfit'
-    ];
-
-    requiredNumbers.forEach(key => {
-      if (typeof value[key] !== 'number' || !Number.isFinite(value[key] as number)) {
-        throw new Error('Save economy data is invalid.');
-      }
-    });
-    if (typeof value.isOpen !== 'boolean') {
-      throw new Error('Save economy data is invalid.');
-    }
-
-    return {
-      money: value.money!,
-      ticketPrice: value.ticketPrice!,
-      totalVisitors: value.totalVisitors!,
-      activeVisitors: value.activeVisitors!,
-      dailyIncome: value.dailyIncome!,
-      dailyExpenses: value.dailyExpenses!,
-      netProfit: value.netProfit!,
-      isOpen: value.isOpen!
-    };
-  }
-
-  private validateResearchSave(raw: unknown): ResearchState {
-    const value = raw as Partial<ResearchState>;
-    if (!Array.isArray(value.unlocked) || !Array.isArray(value.completed)) {
-      throw new Error('Save research data is invalid.');
-    }
-    if (!(typeof value.activeResearchId === 'string' || value.activeResearchId === null)) {
-      throw new Error('Save research data is invalid.');
-    }
-    if (typeof value.remainingTime !== 'number' || !Number.isFinite(value.remainingTime)) {
-      throw new Error('Save research data is invalid.');
-    }
-
-    const knownKinds = new Set<PlaceableBuildingKind>([
-      ...Object.values(RideType),
-      ...Object.values(ShopType),
-      ...Object.values(ServiceType),
-      ...Object.values(DecorationType)
-    ]);
-    const knownResearchIds = new Set(this.researchSystem.getNodes().map(node => node.id));
-
-    value.unlocked.forEach(kind => {
-      if (!knownKinds.has(kind as PlaceableBuildingKind)) {
-        throw new Error('Save research data contains unknown unlocks.');
-      }
-    });
-    value.completed.forEach(id => {
-      if (!knownResearchIds.has(id)) {
-        throw new Error('Save research data contains unknown research nodes.');
-      }
-    });
-    if (value.activeResearchId !== null && !knownResearchIds.has(value.activeResearchId)) {
-      throw new Error('Save research data contains an unknown active research node.');
-    }
-
-    return {
-      unlocked: [...value.unlocked] as PlaceableBuildingKind[],
-      completed: [...value.completed],
-      activeResearchId: value.activeResearchId,
-      remainingTime: Math.max(0, value.remainingTime)
-    };
-  }
-
-  private validateChallengesSave(raw: unknown): ChallengeState[] {
-    if (!Array.isArray(raw)) {
-      throw new Error('Save challenge data is invalid.');
-    }
-
-    const templateById = new Map(this.challengeSystem.getState().map(challenge => [challenge.id, challenge]));
-    return raw.map((entry): ChallengeState => {
-      const challenge = entry as Partial<ChallengeState>;
-      const template = challenge.id ? templateById.get(challenge.id) : undefined;
-      if (!template) {
-        throw new Error('Save challenge data contains unknown challenges.');
-      }
-      if (
-        typeof challenge.progress !== 'number' ||
-        !Number.isFinite(challenge.progress) ||
-        typeof challenge.completed !== 'boolean' ||
-        typeof challenge.claimed !== 'boolean'
-      ) {
-        throw new Error('Save challenge data is invalid.');
-      }
-
-      return {
-        ...template,
-        progress: challenge.progress,
-        completed: challenge.completed,
-        claimed: challenge.claimed
-      };
-    });
-  }
-
-  private validateBuildingsSave(raw: unknown): SavedBuildingsData {
-    const value = raw as Partial<SavedBuildingsData>;
-    if (
-      !Array.isArray(value.paths) ||
-      !Array.isArray(value.rides) ||
-      !Array.isArray(value.shops) ||
-      !Array.isArray(value.services) ||
-      !Array.isArray(value.decorations)
-    ) {
-      throw new Error('Save buildings data is invalid.');
-    }
-
-    const pathSet = new Set<number>();
-    const occupied = new Set<number>();
-
-    const paths = value.paths.map(entry => this.validatePathEntry(entry, pathSet));
-    const rides = value.rides.map(entry => this.validateRideEntry(entry, occupied, pathSet));
-    const shops = value.shops.map(entry => this.validateShopEntry(entry, occupied, pathSet));
-    const services = value.services.map(entry => this.validateServiceEntry(entry, occupied, pathSet));
-    const decorations = value.decorations.map(entry => this.validateDecorationEntry(entry, occupied, pathSet));
-
-    return { paths, rides, shops, services, decorations };
-  }
-
-  private validatePosition(raw: unknown, label: string): GridPosition {
-    const position = raw as Partial<GridPosition>;
-    if (
-      typeof position?.x !== 'number' ||
-      typeof position?.z !== 'number' ||
-      !Number.isInteger(position.x) ||
-      !Number.isInteger(position.z)
-    ) {
-      throw new Error(`${label} has an invalid position.`);
-    }
-    const validated = { x: position.x, z: position.z };
-    if (!GridHelper.isValidGridPosition(validated)) {
-      throw new Error(`${label} is outside the map.`);
-    }
-    return validated;
-  }
-
-  private validatePathEntry(raw: unknown, pathSet: Set<number>): SavedPathEntry {
-    const entry = raw as Partial<SavedPathEntry>;
-    const position = this.validatePosition(entry.position, 'Path');
-    const key = GridHelper.getGridKey(position);
-    if (pathSet.has(key)) throw new Error('Save contains duplicate paths.');
-    pathSet.add(key);
-    return { position };
-  }
-
-  private validateRotation(raw: unknown, label: string): number {
-    if (raw === undefined) return 0;
-    if (typeof raw !== 'number' || !Number.isFinite(raw)) {
-      throw new Error(`${label} has an invalid rotation.`);
-    }
-    const quarterTurn = Math.PI / 2;
-    return Math.round(raw / quarterTurn) * quarterTurn;
-  }
-
-  private validateRideEntry(raw: unknown, occupied: Set<number>, pathSet: Set<number>): SavedRideEntry {
-    const entry = raw as Partial<SavedRideEntry>;
-    if (!Object.values(RideType).includes(entry.subType as RideType)) {
-      throw new Error('Save contains an unknown ride.');
-    }
-    if (typeof entry.price !== 'number' || !Number.isFinite(entry.price)) {
-      throw new Error('Save ride price is invalid.');
-    }
-    const position = this.validatePosition(entry.position, 'Ride');
-    const cells: GridPosition[] = [];
-    const size = RIDE_SIZES[entry.subType as RideType];
-    for (let dx = 0; dx < size.width; dx++) {
-      for (let dz = 0; dz < size.height; dz++) {
-        const cell = { x: position.x + dx, z: position.z + dz };
-        if (!GridHelper.isValidGridPosition(cell)) {
-          throw new Error('Save contains a ride outside the map.');
-        }
-        const key = GridHelper.getGridKey(cell);
-        if (occupied.has(key) || pathSet.has(key)) {
-          throw new Error('Save contains overlapping buildings.');
-        }
-        occupied.add(key);
-        cells.push(cell);
-      }
-    }
-    const hasPathAccess = cells.some(cell =>
-      GridHelper.getAdjacentPositions(cell).some(neighbor => pathSet.has(GridHelper.getGridKey(neighbor)))
-    );
-    if (!hasPathAccess) throw new Error('Save contains a ride without path access.');
-
-    return {
-      position,
-      subType: entry.subType as RideType,
-      price: Math.round(entry.price),
-      rotationY: this.validateRotation(entry.rotationY, 'Ride')
-    };
-  }
-
-  private validateShopEntry(raw: unknown, occupied: Set<number>, pathSet: Set<number>): SavedShopEntry {
-    const entry = raw as Partial<SavedShopEntry>;
-    if (!Object.values(ShopType).includes(entry.subType as ShopType)) {
-      throw new Error('Save contains an unknown shop.');
-    }
-    if (typeof entry.price !== 'number' || !Number.isFinite(entry.price)) {
-      throw new Error('Save shop price is invalid.');
-    }
-    const position = this.validateSingleCellBuilding(entry.position, occupied, pathSet, 'Shop');
-    this.assertPathAdjacent(position, pathSet, 'Shop');
-    return {
-      position,
-      subType: entry.subType as ShopType,
-      price: Math.round(entry.price),
-      rotationY: this.validateRotation(entry.rotationY, 'Shop')
-    };
-  }
-
-  private validateServiceEntry(raw: unknown, occupied: Set<number>, pathSet: Set<number>): SavedServiceEntry {
-    const entry = raw as Partial<SavedServiceEntry>;
-    if (!Object.values(ServiceType).includes(entry.subType as ServiceType)) {
-      throw new Error('Save contains an unknown service.');
-    }
-    const position = this.validateSingleCellBuilding(entry.position, occupied, pathSet, 'Service');
-    this.assertPathAdjacent(position, pathSet, 'Service');
-    return {
-      position,
-      subType: entry.subType as ServiceType,
-      rotationY: this.validateRotation(entry.rotationY, 'Service')
-    };
-  }
-
-  private validateDecorationEntry(raw: unknown, occupied: Set<number>, pathSet: Set<number>): SavedDecorationEntry {
-    const entry = raw as Partial<SavedDecorationEntry>;
-    if (!Object.values(DecorationType).includes(entry.subType as DecorationType)) {
-      throw new Error('Save contains an unknown decoration.');
-    }
-    const position = this.validateSingleCellBuilding(entry.position, occupied, pathSet, 'Decoration');
-    return {
-      position,
-      subType: entry.subType as DecorationType,
-      rotationY: this.validateRotation(entry.rotationY, 'Decoration')
-    };
-  }
-
-  private validateSingleCellBuilding(raw: unknown, occupied: Set<number>, pathSet: Set<number>, label: string): GridPosition {
-    const position = this.validatePosition(raw, label);
-    const key = GridHelper.getGridKey(position);
-    if (occupied.has(key) || pathSet.has(key)) {
-      throw new Error('Save contains overlapping buildings.');
-    }
-    occupied.add(key);
-    return position;
-  }
-
-  private assertPathAdjacent(position: GridPosition, pathSet: Set<number>, label: string): void {
-    const hasAdjacentPath = GridHelper
-      .getAdjacentPositions(position)
-      .some(neighbor => pathSet.has(GridHelper.getGridKey(neighbor)));
-    if (!hasAdjacentPath) {
-      throw new Error(`Save contains a ${label.toLowerCase()} without path access.`);
-    }
-  }
-
   public playOpeningIntro(onComplete?: () => void): void {
     const mobile = isMobile();
     this.controlsLocked = true;
     this.cancelBuildMode();
     this.deselectBuilding();
-    void this.ensureAudioRunning();
+    void this.audio.resume();
 
     const toPosition = this.scene.camera.position.clone();
     const toTarget = this.cameraController.getTarget().clone();
@@ -1838,8 +1126,21 @@ export class Game {
     };
   }
 
-  public waitForOpeningVisuals(): Promise<void> {
-    return this.scene.waitForOpeningVisuals();
+  /**
+   * Resolves once the opening scene can be shown without first-use hitches:
+   * scenery and visitor models loaded, shaders compiled, textures uploaded.
+   * Callers keep the screen covered until then.
+   */
+  public async prepareOpeningVisuals(): Promise<void> {
+    await Promise.all([
+      this.scene.waitForOpeningVisuals(),
+      this.visitorSystem.preloadVisuals(),
+    ]);
+    await this.renderer.warmUp(
+      this.scene.scene,
+      this.scene.camera,
+      this.visitorSystem.getWarmupTextures()
+    );
   }
 
   private updateOpeningIntro(deltaTime: number): void {
@@ -1851,7 +1152,7 @@ export class Game {
     if (!intro.lightningFired && intro.elapsed >= 2.05) {
       intro.lightningFired = true;
       this.scene.forceLightning();
-      this.playInstantOneShot(this.thunderTrack);
+      this.audio.playThunder();
     }
 
     const raw = intro.elapsed / intro.duration;
@@ -1895,105 +1196,18 @@ export class Game {
     this.scene.updateRetroOverlay(deltaTime);
 
     this.scene.updateWeather(deltaTime);
-    this.updateConstructionBursts(deltaTime);
-    this.buildingSystem.update(deltaTime);
-    // Use direct getters — no per-frame object spread (getState() copies the whole state).
-    const sim = this.simulationEntities;
-    sim.rides       = this.buildingSystem.getRides();
-    sim.shops       = this.buildingSystem.getShops();
-    sim.services    = this.buildingSystem.getServices();
-    sim.decorations = this.buildingSystem.getDecorations();
-    sim.isOpen      = this.economySystem.isOpen;
-    sim.ticketPrice = this.economySystem.ticketPrice;
-    sim.parkRating  = this.economySystem.parkRating;
+    this.constructionEffects.update(deltaTime);
 
-    // Begin batch BEFORE visitor update so that onVisitorSpend / onVisitorLeave /
-    // onVisitorSpawn mutations are all deferred and collapsed into one notification
-    // at endBatch(), instead of firing separately outside the batch window.
-    this.economySystem.beginBatch();
-    this.visitorSystem.update(deltaTime, sim);
+    // The park itself runs on park time: scaled by the chosen speed, 0 when paused.
+    if (this.timeScale > 0) this.park.advance(deltaTime * this.timeScale);
 
-    const unlocked = this.researchSystem.update(deltaTime);
-    if (unlocked.length > 0) {
-      this.showFloatingText('Research complete!', { x: 24, z: 47 }, '#facc15');
-    }
-
-    this.tickOneShotAudio(this.windTrack, deltaTime, [30, 30]);
-    this.tickOneShotAudio(this.ambience1Track, deltaTime, [22, 18]);
+    this.audio.update(deltaTime);
     if (this.scene.consumeLightningTrigger()) {
-      this.playInstantOneShot(this.thunderTrack);
+      this.audio.playThunder();
     }
 
     this.processChallengeRewardQueue(deltaTime);
-
-    // Economy mutations for maintenance + rating (already inside the batch started above).
-
-    const maintenance = this.buildingSystem.getMaintenanceChargePerInterval();
-    this.economySystem.setMaintenancePerMinute(maintenance * (60 / this.MAINTENANCE_UPDATE_INTERVAL));
-
-    this.maintenanceUpdateTimer += deltaTime;
-    if (this.maintenanceUpdateTimer >= this.MAINTENANCE_UPDATE_INTERVAL) {
-      this.maintenanceUpdateTimer = 0;
-
-      if (maintenance > 0) this.economySystem.chargeMaintenance(maintenance);
-    }
-
-    this.ratingUpdateTimer += deltaTime;
-    this.happinessCrashCooldown -= deltaTime;
-    if (this.ratingUpdateTimer >= this.RATING_UPDATE_INTERVAL) {
-      this.ratingUpdateTimer = 0;
-      const counts = this.buildingSystem.getBuildingCounts();
-      const avgHappiness = this.visitorSystem.getAverageHappiness();
-
-      // Track rolling happiness history for crash detection
-      this.happinessHistory.push(avgHappiness);
-      if (this.happinessHistory.length > Game.HAPPINESS_HISTORY_SIZE) this.happinessHistory.shift();
-      if (
-        this.happinessHistory.length >= Game.HAPPINESS_HISTORY_SIZE &&
-        this.happinessCrashCooldown <= 0
-      ) {
-        const drop = this.happinessHistory[0] - avgHappiness;
-        if (drop >= Game.HAPPINESS_CRASH_DELTA) {
-          this.happinessCrashCooldown = Game.HAPPINESS_CRASH_COOLDOWN;
-          this.events.emit('newThought', {
-            id: Math.random().toString(36).substring(2, 9),
-            emoji: '⚠️',
-            text: 'Guest happiness is plummeting!',
-            timestamp: Date.now(),
-            kind: 'park_event',
-          });
-        }
-      }
-
-      this.economySystem.updateParkRating(
-        avgHappiness,
-        this.buildingSystem.getFacilityScore(),
-        this.buildingSystem.getDecorationAppeal(),
-        this.visitorSystem.getVisitorCount(),
-        counts[BuildingType.RIDE],
-        counts[BuildingType.SHOP],
-        counts[BuildingType.SERVICE]
-      );
-      const updatedEconState = this.economySystem.getState();
-      const completed = this.challengeSystem.update(this.RATING_UPDATE_INTERVAL, {
-        totalVisitors: updatedEconState.totalVisitors,
-        activeVisitors: updatedEconState.activeVisitors,
-        averageHappiness: avgHappiness,
-        netProfit: updatedEconState.netProfit,
-        parkRating: updatedEconState.parkRating,
-        buildingCounts: counts,
-        serviceAndDecorationCount: counts[BuildingType.SERVICE] + counts[BuildingType.DECORATION],
-        rideCount: counts[BuildingType.RIDE],
-        shopCount: counts[BuildingType.SHOP],
-        serviceCount: counts[BuildingType.SERVICE],
-        decorationCount: counts[BuildingType.DECORATION]
-      });
-
-      completed.forEach(challenge => this.queueChallengeReward(challenge.id));
-    }
-
-    // Flush: sends at most one notification covering all mutations this tick.
-    this.economySystem.endBatch();
+    this.refreshSelectedRide(deltaTime);
 
     // Throttle economy → React: emit at most every ECONOMY_UI_INTERVAL seconds.
     // This prevents 60 React re-renders/sec when visitors are spending money.
@@ -2028,27 +1242,11 @@ export class Game {
     const nextId = this.challengeRewardQueue.shift();
     if (!nextId) return;
 
-    const claimed = this.challengeSystem.claimReward(nextId);
+    const claimed = this.park.claimChallenge(nextId);
     if (!claimed) return;
 
-    if (claimed.reward.money > 0) {
-      this.economySystem.addMoney(claimed.reward.money);
-    }
-    if (claimed.reward.rating > 0) {
-      const state = this.economySystem.getState();
-      const counts = this.buildingSystem.getBuildingCounts();
-      this.economySystem.updateParkRating(
-        Math.min(100, state.averageHappiness + claimed.reward.rating),
-        this.buildingSystem.getFacilityScore(),
-        this.buildingSystem.getDecorationAppeal() + claimed.reward.rating,
-        this.visitorSystem.getVisitorCount(),
-        counts[BuildingType.RIDE],
-        counts[BuildingType.SHOP],
-        counts[BuildingType.SERVICE]
-      );
-    }
-    this.showFloatingText(`Challenge +$${claimed.reward.money}`, { x: 24, z: 46 }, '#bef264');
-    this.playInstantOneShot(this.challengeTrack);
+    this.showFloatingText(`Challenge +$${claimed.reward.money}`, { x: 12, z: 12 }, '#bef264');
+    this.audio.playChallenge();
     this.events.emit('challengeCompleted', claimed);
     this.challengeRewardTimer = this.CHALLENGE_REWARD_SPACING;
   }
@@ -2086,11 +1284,7 @@ export class Game {
     lanternPool.dispose();
     window.removeEventListener('resize', this.resizeHandler);
     window.removeEventListener('keydown', this.keyHandler);
-    this.teardownAudioResume();
-    if (this.ambience2StartTimer) {
-      window.clearTimeout(this.ambience2StartTimer);
-      this.ambience2StartTimer = null;
-    }
+    this.audio.dispose();
     this.assetWarmupTimers.forEach(timer => window.clearTimeout(timer));
     this.assetWarmupTimers.length = 0;
     const win = window as Window & { cancelIdleCallback?: (handle: number) => void };
@@ -2103,12 +1297,7 @@ export class Game {
     this.previewRedMat.dispose();
     this.previewEdgeGreenMat.dispose();
     this.previewEdgeRedMat.dispose();
-    for (const burst of this.constructionBursts) {
-      this.scene.scene.remove(burst.group);
-      burst.dustMaterial.dispose();
-    }
-    this.constructionBursts.length = 0;
-    this.constructionDustGeo.dispose();
+    this.constructionEffects.dispose();
     this.selectionFillMat.dispose();
     this.selectionEdgeMat.dispose();
     if (this.selectionHighlight) {
@@ -2117,19 +1306,11 @@ export class Game {
       this.selectionHighlightEdge?.geometry.dispose();
       this.selectionHighlight = null;
     }
-    this.buildingSystem.clear();
-    this.visitorSystem.dispose();
+    this.park.dispose();
     disposeEmojiTextureCache();
     disposeBuildingGLTFCache();
     this.scene.dispose();
     this.renderer.dispose();
-    for (const track of this.loopTracks) {
-      if (track.audio.isPlaying) track.audio.stop();
-    }
-    for (const oneShot of [this.windTrack, this.ambience1Track, this.ambience2Track, this.thunderTrack, this.challengeTrack, this.buildTrack]) {
-      if (oneShot.audio.isPlaying) oneShot.audio.stop();
-    }
     this.events.clear();
-    this.scene.camera.remove(this.audioListener);
   }
 }

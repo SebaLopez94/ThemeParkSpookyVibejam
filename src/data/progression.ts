@@ -1,45 +1,104 @@
 import {
-  BuildingType,
   ChallengeDefinition,
   DecorationType,
   ResearchNode,
-  RideType
+  RideType,
+  ShopType
 } from '../types';
 
+/**
+ * Research tree. Two cheap side projects, then two ride branches that meet at
+ * the coaster:
+ *
+ *   Macabre Props            Voodoo Trinkets
+ *   Eye of Doom ──▶ House of Screams ──┐
+ *                                      ├──▶ Terror Coaster (either branch)
+ *   Kraken ──────▶ Infernal Tower ─────┘
+ *
+ * The gentle branch (Ferris Wheel, Haunted House) suits relaxers, the wild one
+ * (Kraken, Infernal Tower) suits thrill seekers.
+ */
 export const RESEARCH_NODES: ResearchNode[] = [
   {
-    id: 'research_terror_coaster',
-    name: 'Terror Coaster Engineering',
-    description: 'Unlock the Roller Coaster - the most thrilling and profitable ride in the park.',
-    cost: 1400,
-    duration: 100,
-    unlocks: [RideType.ROLLER_COASTER],
+    id: 'research_macabre_props',
+    name: 'Macabre Props',
+    description: 'Unlock the Skeleton and Frankenstein props - stronger scenery for a growing park.',
+    cost: 350,
+    duration: 35,
+    unlocks: [DecorationType.SKELETON_DECORATION, DecorationType.FRANKENSTEIN_DECORATION],
+    dependencies: []
+  },
+  {
+    id: 'research_voodoo_trinkets',
+    name: 'Voodoo Trinkets',
+    description: 'Unlock the Voodoo Shop - happy guests with spare cash buy souvenirs.',
+    cost: 450,
+    duration: 40,
+    unlocks: [ShopType.GIFT_SHOP],
     dependencies: []
   },
   {
     id: 'research_eye_of_doom',
     name: 'Eye of Doom Blueprints',
-    description: 'Unlock the Ferris Wheel - a prestige ride that draws bigger crowds.',
-    cost: 650,
-    duration: 55,
+    description: 'Unlock the Ferris Wheel - a gentle ride that relaxed guests love.',
+    cost: 700,
+    duration: 50,
     unlocks: [RideType.FERRIS_WHEEL],
+    dependencies: []
+  },
+  {
+    id: 'research_kraken',
+    name: 'Kraken Summoning',
+    description: 'Unlock the Kraken Ride - a big, wild ride with room for ten guests per cycle.',
+    cost: 1300,
+    duration: 70,
+    unlocks: [RideType.KRAKEN_RIDE],
     dependencies: []
   },
   {
     id: 'research_haunted_house',
     name: 'House of Screams',
     description: 'Unlock the Haunted House - a premium walk-through horror experience.',
-    cost: 900,
-    duration: 70,
+    cost: 2200,
+    duration: 90,
     unlocks: [RideType.HAUNTED_HOUSE],
+    dependencies: ['research_eye_of_doom']
+  },
+  {
+    id: 'research_infernal_tower',
+    name: 'Infernal Engineering',
+    description: 'Unlock the Infernal Tower - a drop tower for guests chasing pure panic.',
+    cost: 3400,
+    duration: 110,
+    unlocks: [RideType.INFERNAL_TOWER],
+    dependencies: ['research_kraken']
+  },
+  {
+    id: 'research_terror_coaster',
+    name: 'Terror Coaster Engineering',
+    description: 'Unlock the Roller Coaster - the most thrilling and profitable ride in the park.',
+    cost: 5500,
+    duration: 150,
+    unlocks: [RideType.ROLLER_COASTER],
     dependencies: [],
-    dependenciesAny: ['research_terror_coaster', 'research_eye_of_doom']
+    dependenciesAny: ['research_haunted_house', 'research_infernal_tower']
   }
 ];
 
-// Challenge progression across 5 tiers — each tier unlocks after the previous one
-// feels achieved, not gated, so all challenges are always visible.
-// Total reward pool: ~$22 000 across 20 challenges.
+/**
+ * Challenges across 5 tiers. All are visible from the start.
+ *
+ * Rules the numbers follow:
+ * - Nothing completes on its own: an empty or untouched park earns no reward.
+ * - Everything is reachable under the mobile visitor cap (see MAX_VISITORS_MOBILE);
+ *   `tests/progression.test.ts` checks this.
+ * - `profit_streak` targets are dollars of operating profit per minute.
+ * - `happiness_streak` challenges set `minVisitors`: a handful of delighted guests in
+ *   a park that just opened does not count.
+ * - Reward stars are permanent rating prestige (see PRESTIGE_PER_REWARD_STAR).
+ *
+ * Ids are stable: they are stored in save files.
+ */
 export const INITIAL_CHALLENGES: ChallengeDefinition[] = [
 
   // ── TIER I  The Gates Open ───────────────────────────────────────────────
@@ -49,7 +108,7 @@ export const INITIAL_CHALLENGES: ChallengeDefinition[] = [
     description: 'Build 1 ride.',
     type: 'ride_count',
     target: 1,
-    reward: { money: 400, rating: 3 },
+    reward: { money: 200, rating: 2 },
     tier: 1
   },
   {
@@ -58,7 +117,7 @@ export const INITIAL_CHALLENGES: ChallengeDefinition[] = [
     description: 'Build 1 shop.',
     type: 'shop_count',
     target: 1,
-    reward: { money: 250, rating: 2 },
+    reward: { money: 150, rating: 1 },
     tier: 1
   },
   {
@@ -67,7 +126,7 @@ export const INITIAL_CHALLENGES: ChallengeDefinition[] = [
     description: 'Attract 20 visitors.',
     type: 'visitor_count',
     target: 20,
-    reward: { money: 300, rating: 3 },
+    reward: { money: 250, rating: 2 },
     tier: 1
   },
 
@@ -75,19 +134,19 @@ export const INITIAL_CHALLENGES: ChallengeDefinition[] = [
   {
     id: 'challenge_decorations_3',
     title: 'Dark Atmosphere',
-    description: 'Place 5 decorations.',
+    description: 'Place 6 decorations.',
     type: 'decoration_count',
-    target: 5,
-    reward: { money: 300, rating: 2 },
+    target: 6,
+    reward: { money: 200, rating: 2 },
     tier: 2
   },
   {
     id: 'challenge_visitors_30',
     title: 'Ghost Crowd',
-    description: 'Attract 45 visitors.',
+    description: 'Attract 60 visitors.',
     type: 'visitor_count',
-    target: 45,
-    reward: { money: 500, rating: 3 },
+    target: 60,
+    reward: { money: 350, rating: 2 },
     tier: 2
   },
   {
@@ -96,19 +155,31 @@ export const INITIAL_CHALLENGES: ChallengeDefinition[] = [
     description: 'Build 1 service building.',
     type: 'service_count',
     target: 1,
-    reward: { money: 300, rating: 2 },
+    reward: { money: 150, rating: 1 },
     tier: 2
   },
   {
     id: 'challenge_happiness_1',
     title: 'Happy Haunting',
-    description: 'Happiness above 65 for 35s.',
+    description: 'Happiness above 66 for 40s with 30+ guests.',
     type: 'happiness_streak',
-    target: 65,
-    duration: 35,
-    reward: { money: 500, rating: 4 },
+    target: 66,
+    duration: 40,
+    minVisitors: 30,
+    reward: { money: 400, rating: 3 },
     tier: 2
   },
+  {
+    id: 'challenge_profit_1',
+    title: 'Blood Money',
+    description: 'Earn $350/min profit for 45s.',
+    type: 'profit_streak',
+    target: 350,
+    duration: 45,
+    reward: { money: 400, rating: 2 },
+    tier: 2
+  },
+
   // ── TIER III  A Real Nightmare ───────────────────────────────────────────
   {
     id: 'challenge_all_shops',
@@ -116,34 +187,34 @@ export const INITIAL_CHALLENGES: ChallengeDefinition[] = [
     description: 'Build 3 shops.',
     type: 'shop_count',
     target: 3,
-    reward: { money: 700, rating: 4 },
+    reward: { money: 350, rating: 2 },
     tier: 3
   },
   {
     id: 'challenge_visitors_60',
     title: 'The Masses Arrive',
-    description: 'Attract 85 visitors.',
+    description: 'Attract 150 visitors.',
     type: 'visitor_count',
-    target: 85,
-    reward: { money: 800, rating: 4 },
+    target: 150,
+    reward: { money: 500, rating: 3 },
     tier: 3
   },
   {
     id: 'challenge_three_rides',
     title: 'Triple Threat',
-    description: 'Build 4 rides.',
+    description: 'Build 3 rides.',
     type: 'ride_count',
-    target: 4,
-    reward: { money: 900, rating: 5 },
+    target: 3,
+    reward: { money: 600, rating: 3 },
     tier: 3
   },
   {
     id: 'challenge_rating_50',
     title: 'Rising Dread',
-    description: 'Reach 55 park rating.',
+    description: 'Reach 65 park rating.',
     type: 'rating_threshold',
-    target: 55,
-    reward: { money: 800, rating: 0 },
+    target: 65,
+    reward: { money: 600, rating: 0 },
     tier: 3
   },
 
@@ -151,48 +222,49 @@ export const INITIAL_CHALLENGES: ChallengeDefinition[] = [
   {
     id: 'challenge_visitors_100',
     title: 'The Haunted Hundreds',
-    description: 'Attract 140 visitors.',
+    description: 'Attract 300 visitors.',
     type: 'visitor_count',
-    target: 140,
-    reward: { money: 1500, rating: 6 },
+    target: 300,
+    reward: { money: 800, rating: 4 },
     tier: 4
   },
   {
     id: 'challenge_active_15',
     title: 'Packed Graveyard',
-    description: '25 visitors at once.',
+    description: '45 visitors at once.',
     type: 'active_visitors',
-    target: 25,
-    reward: { money: 1000, rating: 4 },
+    target: 45,
+    reward: { money: 700, rating: 3 },
     tier: 4
   },
   {
     id: 'challenge_happiness_2',
     title: 'Waves of Delight',
-    description: 'Happiness above 75 for 60s.',
+    description: 'Happiness above 70 for 60s with 60+ guests.',
     type: 'happiness_streak',
-    target: 75,
+    target: 70,
     duration: 60,
-    reward: { money: 1200, rating: 6 },
+    minVisitors: 60,
+    reward: { money: 900, rating: 4 },
     tier: 4
   },
   {
     id: 'challenge_rating_70',
     title: 'Crowned in Darkness',
-    description: 'Reach 75 park rating.',
+    description: 'Reach 78 park rating.',
     type: 'rating_threshold',
-    target: 75,
-    reward: { money: 1800, rating: 0 },
+    target: 78,
+    reward: { money: 1000, rating: 0 },
     tier: 4
   },
   {
     id: 'challenge_profit_2',
     title: 'Sustained Terror',
-    description: 'Positive profit for 5 minutes.',
+    description: 'Earn $500/min profit for 2 minutes.',
     type: 'profit_streak',
-    target: 1,
-    duration: 300,
-    reward: { money: 1500, rating: 5 },
+    target: 500,
+    duration: 120,
+    reward: { money: 1000, rating: 4 },
     tier: 4
   },
 
@@ -200,20 +272,21 @@ export const INITIAL_CHALLENGES: ChallengeDefinition[] = [
   {
     id: 'challenge_visitors_200',
     title: 'Haunted Empire',
-    description: 'Attract 240 visitors.',
+    description: 'Attract 600 visitors.',
     type: 'visitor_count',
-    target: 240,
-    reward: { money: 3500, rating: 8 },
+    target: 600,
+    reward: { money: 1500, rating: 5 },
     tier: 5
   },
   {
     id: 'challenge_happiness_3',
     title: 'The Perfect Nightmare',
-    description: 'Happiness above 84 for 75s.',
+    description: 'Happiness above 73 for 90s with 70+ guests.',
     type: 'happiness_streak',
-    target: 84,
-    duration: 75,
-    reward: { money: 2500, rating: 7 },
+    target: 73,
+    duration: 90,
+    minVisitors: 70,
+    reward: { money: 1500, rating: 5 },
     tier: 5
   },
   {
@@ -222,15 +295,7 @@ export const INITIAL_CHALLENGES: ChallengeDefinition[] = [
     description: 'Reach 88 park rating.',
     type: 'rating_threshold',
     target: 88,
-    reward: { money: 3000, rating: 0 },
+    reward: { money: 2000, rating: 0 },
     tier: 5
   }
 ];
-
-export const RATING_BUILDING_WEIGHTS: Partial<Record<BuildingType, number>> = {
-  [BuildingType.PATH]: 1,
-  [BuildingType.RIDE]: 4,
-  [BuildingType.SHOP]: 3,
-  [BuildingType.SERVICE]: 3,
-  [BuildingType.DECORATION]: 2
-};

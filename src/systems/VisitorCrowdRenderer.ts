@@ -76,6 +76,8 @@ interface CrowdLayer {
   walkDuration: number;
   /** Instances written so far in the current sync() pass. */
   cursor: number;
+  /** Settles once the model is baked (or has failed); never rejects. */
+  settled: Promise<void>;
 }
 
 /** Per-vertex data that does not change between poses — read once per mesh. */
@@ -322,6 +324,23 @@ export class VisitorCrowdRenderer {
     }
   }
 
+  /**
+   * Loads and bakes every visitor model up front. Without this the bake and
+   * the shader/texture setup happen on the frame the first visitor walks in.
+   */
+  public preload(): Promise<void> {
+    return Promise.all(VISITOR_MODEL_PATHS.map((_, index) => this.getLayer(index).settled)).then(() => undefined);
+  }
+
+  /** Animation textures of the models baked so far, for renderer warm-up. */
+  public getTextures(): THREE.Texture[] {
+    const textures: THREE.Texture[] = [];
+    for (const layer of this.layers) {
+      layer?.parts.forEach(part => textures.push(part.texture));
+    }
+    return textures;
+  }
+
   /** Hides every instance — used when all visitors are removed at once. */
   public reset(): void {
     for (const layer of this.layers) {
@@ -347,22 +366,32 @@ export class VisitorCrowdRenderer {
     const existing = this.layers[modelIndex];
     if (existing) return existing;
 
-    const layer: CrowdLayer = { state: 'loading', parts: [], walkDuration: 0, cursor: 0 };
+    let settle: () => void = () => undefined;
+    const layer: CrowdLayer = {
+      state: 'loading',
+      parts: [],
+      walkDuration: 0,
+      cursor: 0,
+      settled: new Promise<void>(resolve => { settle = resolve; }),
+    };
     this.layers[modelIndex] = layer;
     const modelPath = VISITOR_MODEL_PATHS[modelIndex];
 
     sharedGLTFLoader.load(modelPath, gltf => {
-      if (this.disposed || this.layers[modelIndex] !== layer) return;
-      try {
-        this.buildLayer(layer, gltf, modelPath);
-        layer.state = 'ready';
-      } catch {
-        // Visitors of this model keep the lightweight fallback body.
-        this.disposeLayer(layer);
-        layer.state = 'failed';
+      if (!this.disposed && this.layers[modelIndex] === layer) {
+        try {
+          this.buildLayer(layer, gltf, modelPath);
+          layer.state = 'ready';
+        } catch {
+          // Visitors of this model keep the lightweight fallback body.
+          this.disposeLayer(layer);
+          layer.state = 'failed';
+        }
       }
+      settle();
     }, undefined, () => {
       layer.state = 'failed';
+      settle();
     });
 
     return layer;

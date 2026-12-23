@@ -193,7 +193,7 @@ export class GameScene {
   }
 
   private createEntrancePathExtension(): void {
-    const texture = sharedTextureLoader.load('/models/path.png');
+    const texture = sharedTextureLoader.load('/models/path.webp');
     texture.wrapS = THREE.RepeatWrapping;
     texture.wrapT = THREE.RepeatWrapping;
     texture.colorSpace = THREE.SRGBColorSpace;
@@ -525,7 +525,7 @@ export class GameScene {
     const rng = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
 
     // Two mountain materials — far peaks slightly lighter so they read against the sky
-    const montainTex = sharedTextureLoader.load('/models/montain.png');
+    const montainTex = sharedTextureLoader.load('/models/montain.webp');
     montainTex.colorSpace = THREE.SRGBColorSpace;
     montainTex.wrapS = THREE.RepeatWrapping;
     montainTex.wrapT = THREE.RepeatWrapping;
@@ -892,7 +892,7 @@ export class GameScene {
     // Park interior terrain — sits above forest floor but below paths (y=0.05)
     const parkSize = GRID_WIDTH * GRID_SIZE;
     const parkGeo  = new THREE.PlaneGeometry(parkSize, parkSize, 1, 1);
-    const terrainTexture = sharedTextureLoader.load('/models/terrain.png');
+    const terrainTexture = sharedTextureLoader.load('/models/terrain.webp');
     terrainTexture.wrapS = THREE.RepeatWrapping;
     terrainTexture.wrapT = THREE.RepeatWrapping;
 
@@ -1003,7 +1003,7 @@ export class GameScene {
     // Forest floor — covers everything outside the park
     const size = 600;
     const geo  = new THREE.PlaneGeometry(size, size);
-    const outsideTex = sharedTextureLoader.load('/models/terrain-outside.png');
+    const outsideTex = sharedTextureLoader.load('/models/terrain-outside.webp');
     outsideTex.colorSpace = THREE.SRGBColorSpace;
     outsideTex.wrapS = THREE.RepeatWrapping;
     outsideTex.wrapT = THREE.RepeatWrapping;
@@ -1052,9 +1052,9 @@ export class GameScene {
     const moonGroup = new THREE.Group();
     const moonPos = new THREE.Vector3(-76, 33, -52);
 
-    const moonTexture = sharedTextureLoader.load('/texture/moon1.png');
+    const moonTexture = sharedTextureLoader.load('/texture/moon1.webp');
     moonTexture.colorSpace = THREE.SRGBColorSpace;
-    const moonReliefTexture = sharedTextureLoader.load('/texture/moon2.png');
+    const moonReliefTexture = sharedTextureLoader.load('/texture/moon2.webp');
     moonReliefTexture.colorSpace = THREE.NoColorSpace;
 
     // Main moon body

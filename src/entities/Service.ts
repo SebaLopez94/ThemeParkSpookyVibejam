@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GridPosition, ServiceData, ServiceType, BuildingType } from '../types';
 import { GridHelper, GRID_SIZE } from '../utils/GridHelper';
 import { getBuildingCatalogItem } from '../data/buildings';
+import { SERVICE_CAPACITY } from '../data/buildingEconomy';
 import { loadBuildingGLTF } from '../core/AssetLoader';
 
 export class Service {
@@ -22,6 +23,8 @@ export class Service {
       valueScore: config.valueScore,
       satisfactionEffects: { hygiene: 40 },
       accessCell,
+      capacity: SERVICE_CAPACITY[serviceType],
+      customersCount: 0,
       unlockRequirement: config.unlockRequirement
     };
 

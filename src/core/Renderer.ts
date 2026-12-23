@@ -13,6 +13,21 @@ const FOG_NOISE_OCTAVES = 2;
 /** Fog drift speed in noise-time units per second (frame-rate independent). */
 const FOG_TIME_SPEED_DESKTOP = 0.432;
 const FOG_TIME_SPEED_MOBILE = 0.144;
+/** Longest stretch of texture uploads before yielding to the browser during warm-up. */
+const WARMUP_SLICE_MS = 8;
+
+function collectSceneTextures(scene: THREE.Scene, into: Set<THREE.Texture>): void {
+  scene.traverse(object => {
+    const material = (object as THREE.Mesh).material;
+    if (!material) return;
+    const materials = Array.isArray(material) ? material : [material];
+    for (const entry of materials) {
+      for (const value of Object.values(entry)) {
+        if (value instanceof THREE.Texture) into.add(value);
+      }
+    }
+  });
+}
 
 const HEIGHT_FOG_NOISE = `
 vec3 mod289(vec3 x){ return x - floor(x * (1.0 / 289.0)) * 289.0; }
@@ -82,7 +97,6 @@ export class GameRenderer {
    * instead of a walk over every material.
    */
   private readonly fogUniforms: Record<string, THREE.IUniform>;
-  private fogPatchFrame = 0;
   private lastFogTimestamp = 0;
 
   constructor(container: HTMLElement) {
@@ -237,12 +251,41 @@ export class GameRenderer {
   }
 
   public render(scene: THREE.Scene, camera: THREE.Camera): void {
-    const patchEvery = this.mobile ? 240 : 120;
-    if (this.fogPatchFrame++ % patchEvery === 0) {
-      this.patchSceneHeightFog(scene);
-    }
+    // Every frame, so a model is patched before its first draw: patching it
+    // later would compile its shaders twice (once plain, once with fog).
+    // Already-patched materials are skipped, so this is a plain scene walk.
+    this.patchSceneHeightFog(scene);
     this.updateHeightFog();
     this.renderer.render(scene, camera);
+  }
+
+  /**
+   * Compiles every shader the scene needs and uploads its textures ahead of
+   * the first visible frame, so none of that lands on a frame the player sees.
+   * Shaders compile off the main thread where the driver supports it.
+   */
+  public async warmUp(
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    extraTextures: readonly THREE.Texture[] = []
+  ): Promise<void> {
+    this.patchSceneHeightFog(scene);
+    try {
+      await this.renderer.compileAsync(scene, camera);
+    } catch {
+      // Warm-up is opportunistic: anything missed compiles on first use.
+    }
+
+    const textures = new Set<THREE.Texture>(extraTextures);
+    collectSceneTextures(scene, textures);
+    let sliceStart = performance.now();
+    for (const texture of textures) {
+      if (texture.isRenderTargetTexture || !texture.image) continue;
+      this.renderer.initTexture(texture);
+      if (performance.now() - sliceStart < WARMUP_SLICE_MS) continue;
+      await new Promise<void>(resolve => window.setTimeout(resolve, 0));
+      sliceStart = performance.now();
+    }
   }
 
   public scheduleShaderWarmup(scene: THREE.Scene, camera: THREE.Camera): void {

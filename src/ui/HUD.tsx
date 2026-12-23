@@ -5,12 +5,16 @@ import {
   ChevronUp,
   Coins,
   Laugh,
+  Pause,
+  Play,
   Radio,
   Star,
   TrendingDown,
+  TrendingUp,
   Users,
 } from 'lucide-react';
 import { EconomyState } from '../types';
+import { GameSpeed } from '../data/simulation';
 import { useIsMobile } from '../hooks/useIsMobile';
 
 function Stars({ count, mobile }: { count: number; mobile: boolean }) {
@@ -79,9 +83,16 @@ interface HUDProps {
   economy: EconomyState;
   hideMoney?: boolean;
   lockCollapsed?: boolean;
+  /** Park seconds per real second; 0 is paused. */
+  speed: GameSpeed;
+  onSpeedChange: (speed: GameSpeed) => void;
+  onTogglePause: () => void;
 }
 
-export function HUD({ economy, hideMoney, lockCollapsed = false }: HUDProps) {
+/** Running speeds, in the order the speed button cycles through them. */
+const RUNNING_SPEEDS: GameSpeed[] = [1, 2, 3];
+
+export function HUD({ economy, hideMoney, lockCollapsed = false, speed, onSpeedChange, onTogglePause }: HUDProps) {
   const isMobile = useIsMobile();
   const [mounted, setMounted] = useState(false);
   const [collapsed, setCollapsed] = useState(() => isMobile);
@@ -126,6 +137,13 @@ export function HUD({ economy, hideMoney, lockCollapsed = false }: HUDProps) {
 
   if (!mounted) return null;
 
+  const paused = speed === 0;
+  const profit = Math.round(economy.netProfit);
+  const cycleSpeed = () => {
+    const next = RUNNING_SPEEDS[(RUNNING_SPEEDS.indexOf(speed) + 1) % RUNNING_SPEEDS.length];
+    onSpeedChange(next);
+  };
+
   return (
     <motion.div
       initial={{ y: -100, opacity: 0 }}
@@ -152,9 +170,31 @@ export function HUD({ economy, hideMoney, lockCollapsed = false }: HUDProps) {
           </div>
 
           <div className="px-hud-bar__actions">
-            <span className={`px-hud-status ${economy.isOpen ? 'px-hud-status--open' : 'px-hud-status--closed'}`}>
-              {economy.isOpen ? 'OPEN' : 'CLOSED'}
+            <span
+              className={`px-hud-status ${
+                paused ? 'px-hud-status--paused' : economy.isOpen ? 'px-hud-status--open' : 'px-hud-status--closed'
+              }`}
+            >
+              {paused ? 'PAUSED' : economy.isOpen ? 'OPEN' : 'CLOSED'}
             </span>
+            <button
+              className={`px-btn px-btn--sm${paused ? ' px-hud-speed--active' : ''}`}
+              aria-label={paused ? 'Resume the park' : 'Pause the park'}
+              aria-pressed={paused}
+              title={paused ? 'Resume (Space)' : 'Pause (Space)'}
+              onClick={onTogglePause}
+            >
+              {paused ? <Play /> : <Pause />}
+            </button>
+            <button
+              className={`px-btn px-btn--sm px-hud-speed${!paused && speed > 1 ? ' px-hud-speed--active' : ''}`}
+              aria-label={`Game speed ${paused ? 'paused' : `${speed}x`}. Change speed`}
+              title="Speed (1 / 2 / 3)"
+              disabled={paused}
+              onClick={cycleSpeed}
+            >
+              {paused ? '1x' : `${speed}x`}
+            </button>
             <button
               className="px-btn px-btn--sm"
               aria-label={collapsed ? 'Expand HUD' : 'Collapse HUD'}
@@ -204,9 +244,13 @@ export function HUD({ economy, hideMoney, lockCollapsed = false }: HUDProps) {
                     value={economy.activeVisitors.toLocaleString()}
                   />
                   <InlineStat
-                    icon={<TrendingDown className="px-icon-sm" color="var(--px-red)" />}
-                    label="Burn / Min"
-                    value={`$${economy.maintenancePerMinute.toLocaleString()}`}
+                    icon={
+                      profit < 0
+                        ? <TrendingDown className="px-icon-sm" color="var(--px-red)" />
+                        : <TrendingUp className="px-icon-sm" color="var(--px-green-hi)" />
+                    }
+                    label="Profit / Min"
+                    value={`${profit < 0 ? '-' : ''}$${Math.abs(profit).toLocaleString()}`}
                   />
                 </div>
 

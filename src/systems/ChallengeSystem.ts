@@ -1,5 +1,6 @@
 import { INITIAL_CHALLENGES } from '../data/progression';
 import { ChallengeState, SimulationSnapshot } from '../types';
+import { PRESTIGE_MAX, PRESTIGE_PER_REWARD_STAR } from '../data/simulation';
 
 export class ChallengeSystem {
   private challenges: ChallengeState[] = this.createInitialChallenges();
@@ -20,10 +21,23 @@ export class ChallengeSystem {
   private createInitialChallenges(): ChallengeState[] {
     return INITIAL_CHALLENGES.map(challenge => ({
       ...challenge,
+      reward: { ...challenge.reward },
       progress: 0,
       completed: false,
       claimed: false
     }));
+  }
+
+  /**
+   * Permanent rating bonus earned so far: every claimed challenge adds its
+   * reward stars, converted to rating points and capped.
+   */
+  public getPrestige(): number {
+    let stars = 0;
+    for (let i = 0; i < this.challenges.length; i++) {
+      if (this.challenges[i].claimed) stars += this.challenges[i].reward.rating;
+    }
+    return Math.min(PRESTIGE_MAX, stars * PRESTIGE_PER_REWARD_STAR);
   }
 
   public getState(): ChallengeState[] {
@@ -33,8 +47,20 @@ export class ChallengeSystem {
     return this.cachedState;
   }
 
+  /**
+   * Restores progress from a save. The current challenge list is the base and
+   * saved entries are matched by id, so a save from an older version keeps its
+   * progress and still gains any challenge added since.
+   */
   public restoreSaveData(state: ChallengeState[]): void {
-    this.challenges = state.map(challenge => ({ ...challenge, reward: { ...challenge.reward } }));
+    const savedById = new Map(state.map(challenge => [challenge.id, challenge]));
+    this.challenges = this.createInitialChallenges().map(challenge => {
+      const saved = savedById.get(challenge.id);
+      if (!saved) return challenge;
+      // A challenge finished under an older, lower target is still finished.
+      const progress = saved.completed ? Math.max(saved.progress, challenge.target) : saved.progress;
+      return { ...challenge, progress, completed: saved.completed, claimed: saved.claimed };
+    });
     this.streaks.clear();
     this.invalidateSnapshot();
     this.notify();
@@ -73,15 +99,16 @@ export class ChallengeSystem {
           challenge.progress = Math.min(snapshot.serviceCount, challenge.target);
           break;
         case 'happiness_streak': {
-          const current = snapshot.averageHappiness >= challenge.target
-            ? (this.streaks.get(challenge.id) ?? 0) + deltaTime
-            : 0;
+          const holding = snapshot.averageHappiness >= challenge.target
+            && snapshot.activeVisitors >= (challenge.minVisitors ?? 0);
+          const current = holding ? (this.streaks.get(challenge.id) ?? 0) + deltaTime : 0;
           this.streaks.set(challenge.id, current);
           challenge.progress = Math.min(current, challenge.duration ?? 0);
           break;
         }
         case 'profit_streak': {
-          const current = snapshot.netProfit > 0
+          // `netProfit` is the operating profit per minute; `target` is the rate to hold.
+          const current = snapshot.netProfit >= challenge.target
             ? (this.streaks.get(challenge.id) ?? 0) + deltaTime
             : 0;
           this.streaks.set(challenge.id, current);

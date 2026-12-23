@@ -1,4 +1,17 @@
 import { EconomyState, SavedEconomyData } from '../types';
+import {
+  DEFAULT_TICKET_PRICE,
+  FAIR_TICKET_BASE,
+  MAX_TICKET_PRICE,
+  PRESTIGE_MAX,
+  RATING_HAPPINESS_WEIGHT,
+  RATING_SCENERY_MAX,
+  RATING_VARIETY_MAX,
+  STARTING_MONEY,
+} from '../data/simulation';
+
+/** Seconds of park time covered by the income / expenses rates. */
+const FINANCE_WINDOW_SECONDS = 60;
 
 export class EconomySystem {
   private state: EconomyState;
@@ -19,6 +32,16 @@ export class EconomySystem {
    */
   private batching = false;
   private notifyPending = false;
+
+  /**
+   * Rolling one-minute finance window: one bucket per second of park time.
+   * `incomePerMinute` / `expensesPerMinute` are the sums of these buckets, so
+   * they describe what the park earns now, not since it opened.
+   */
+  private readonly incomeBuckets = new Float64Array(FINANCE_WINDOW_SECONDS);
+  private readonly expenseBuckets = new Float64Array(FINANCE_WINDOW_SECONDS);
+  private financeBucket = 0;
+  private financeBucketTime = 0;
 
   constructor() {
     this.state = this.createInitialState();
@@ -44,18 +67,55 @@ export class EconomySystem {
 
   private createInitialState(): EconomyState {
     return {
-      money: 3500,
-      ticketPrice: 5,
+      money: STARTING_MONEY,
+      ticketPrice: DEFAULT_TICKET_PRICE,
       totalVisitors: 0,
       activeVisitors: 0,
-      parkRating: 10,
+      parkRating: 0,
       averageHappiness: 50,
       dailyIncome: 0,
       dailyExpenses: 0,
       maintenancePerMinute: 0,
+      fairTicketPrice: FAIR_TICKET_BASE,
+      incomePerMinute: 0,
+      expensesPerMinute: 0,
       netProfit: 0,
       isOpen: true
     };
+  }
+
+  private resetFinanceWindow(): void {
+    this.incomeBuckets.fill(0);
+    this.expenseBuckets.fill(0);
+    this.financeBucket = 0;
+    this.financeBucketTime = 0;
+  }
+
+  /**
+   * Advances the finance window by park time. Call once per simulation step.
+   * Each elapsed second retires the oldest bucket from the per-minute rates.
+   */
+  public tick(deltaTime: number): void {
+    this.financeBucketTime += deltaTime;
+    let changed = false;
+    while (this.financeBucketTime >= 1) {
+      this.financeBucketTime -= 1;
+      this.financeBucket = (this.financeBucket + 1) % FINANCE_WINDOW_SECONDS;
+      const income = this.incomeBuckets[this.financeBucket];
+      const expense = this.expenseBuckets[this.financeBucket];
+      if (income !== 0 || expense !== 0) {
+        this.state.incomePerMinute -= income;
+        this.state.expensesPerMinute -= expense;
+        this.incomeBuckets[this.financeBucket] = 0;
+        this.expenseBuckets[this.financeBucket] = 0;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.state.netProfit = this.state.incomePerMinute - this.state.expensesPerMinute;
+      this.invalidateSnapshot();
+      this.notifyListeners();
+    }
   }
 
   /**
@@ -97,28 +157,44 @@ export class EconomySystem {
       activeVisitors: 0,
       dailyIncome: Math.max(0, Math.round(data.dailyIncome)),
       dailyExpenses: Math.max(0, Math.round(data.dailyExpenses)),
-      netProfit: Math.round(data.netProfit),
+      // The profit rate is rebuilt from play; a saved figure says nothing about the next minute.
+      netProfit: 0,
       isOpen: data.isOpen
     };
+    this.resetFinanceWindow();
     this.invalidateSnapshot();
     this.notifyListeners();
   }
 
   public reset(): void {
     this.state = this.createInitialState();
+    this.resetFinanceWindow();
     this.invalidateSnapshot();
     this.notifyListeners();
   }
 
-  public addMoney(amount: number): void {
+  /** Operating income: tickets and sales. Counts toward the profit rate. */
+  public addIncome(amount: number): void {
     const intAmount = Math.round(amount);
     this.state.money += intAmount;
     this.state.dailyIncome += intAmount;
-    this.state.netProfit = this.state.dailyIncome - this.state.dailyExpenses;
+    this.incomeBuckets[this.financeBucket] += intAmount;
+    this.state.incomePerMinute += intAmount;
+    this.state.netProfit = this.state.incomePerMinute - this.state.expensesPerMinute;
     this.invalidateSnapshot();
   }
 
-  /** One-time purchase — deducts money but does NOT count as recurring expense. */
+  /**
+   * Money that is not earned by running the park: challenge rewards and the
+   * refund for selling a building. Kept out of the profit rate on purpose.
+   */
+  public addFunds(amount: number): void {
+    this.state.money += Math.round(amount);
+    this.invalidateSnapshot();
+    this.notifyListeners();
+  }
+
+  /** One-time purchase — deducts money but does NOT count as an operating expense. */
   public spendMoney(amount: number): boolean {
     const intAmount = Math.round(amount);
     if (this.state.money >= intAmount) {
@@ -130,12 +206,24 @@ export class EconomySystem {
     return false;
   }
 
-  /** Recurring maintenance — deducts money AND adds to dailyExpenses. */
-  public chargeMaintenance(amount: number): void {
+  /** Operating expense (upkeep, repairs): always paid, even into debt, and counts against the profit rate. */
+  public chargeExpense(amount: number): void {
     const intAmount = Math.round(amount);
+    if (intAmount <= 0) return;
     this.state.money -= intAmount;
     this.state.dailyExpenses += intAmount;
-    this.state.netProfit = this.state.dailyIncome - this.state.dailyExpenses;
+    this.expenseBuckets[this.financeBucket] += intAmount;
+    this.state.expensesPerMinute += intAmount;
+    this.state.netProfit = this.state.incomePerMinute - this.state.expensesPerMinute;
+    this.invalidateSnapshot();
+    this.notifyListeners();
+  }
+
+  /** What guests think the gate is worth; shown next to the ticket price. */
+  public setFairTicketPrice(price: number): void {
+    const rounded = Math.round(price);
+    if (rounded === this.state.fairTicketPrice) return;
+    this.state.fairTicketPrice = rounded;
     this.invalidateSnapshot();
     this.notifyListeners();
   }
@@ -152,7 +240,7 @@ export class EconomySystem {
   public addVisitor(): void {
     this.state.totalVisitors += 1;
     this.state.activeVisitors += 1;
-    this.addMoney(this.state.ticketPrice);
+    this.addIncome(this.state.ticketPrice);
     this.notifyListeners();
   }
 
@@ -168,38 +256,42 @@ export class EconomySystem {
     this.notifyListeners();
   }
 
+  /**
+   * Recomputes the park rating (0-100).
+   *
+   * @param averageHappiness - mean guest happiness this second (0-100)
+   * @param varietyScore     - 0..RATING_VARIETY_MAX, from the distinct things to do
+   * @param sceneryScore     - 0..RATING_SCENERY_MAX, from decoration relative to park size
+   * @param activeVisitors   - guests inside; an empty park cannot prove a high rating
+   * @param prestige         - 0..PRESTIGE_MAX, permanent bonus earned from challenges
+   */
   public updateParkRating(
     averageHappiness: number,
-    facilityScore: number,
-    decorationAppeal: number,
-    activeVisitors = 0,
-    rideCount = 0,
-    shopCount = 0,
-    serviceCount = 0
+    varietyScore: number,
+    sceneryScore: number,
+    activeVisitors: number,
+    prestige: number
   ): void {
-    const happinessComponent  = averageHappiness * 0.55;
-    const facilityComponent   = Math.min(facilityScore * 1.0, 28);
-    const decorationComponent = Math.min(decorationAppeal, 18);
+    const happinessComponent = averageHappiness * RATING_HAPPINESS_WEIGHT;
+    const varietyComponent = Math.max(0, Math.min(varietyScore, RATING_VARIETY_MAX));
+    const sceneryComponent = Math.max(0, Math.min(sceneryScore, RATING_SCENERY_MAX));
+    const prestigeComponent = Math.max(0, Math.min(prestige, PRESTIGE_MAX));
 
-    // Visitor gate: rating is capped without enough people to validate it
-    const visitorCap = activeVisitors === 0 ? 19
-                     : activeVisitors < 5   ? 29
-                     : activeVisitors < 10  ? 44
-                     : activeVisitors < 15  ? 64
-                     : 92;
-
-    // Diversity gate: a park with only one type of facility can't reach high stars
-    // 1 type (rides only)   → max 49  (2 stars)
-    // 2 types (+ shop)      → max 69  (3 stars)
-    // 3 types (+ service)   → max 92  (4–5 stars)
-    const diversityTypes = (rideCount > 0 ? 1 : 0) + (shopCount > 0 ? 1 : 0) + (serviceCount > 0 ? 1 : 0);
-    const diversityCap = diversityTypes <= 1 ? 49
-                       : diversityTypes === 2 ? 69
-                       : 92;
+    // Visitor gate: rating is capped without enough people to validate it.
+    const visitorCap = activeVisitors === 0 ? 15
+                     : activeVisitors < 5   ? 30
+                     : activeVisitors < 10  ? 45
+                     : activeVisitors < 15  ? 65
+                     : 100;
 
     const smoothed = this.state.averageHappiness * 0.7 + averageHappiness * 0.3;
     this.state.averageHappiness = Math.round(smoothed);
-    this.state.parkRating = Math.max(10, Math.min(visitorCap, diversityCap, Math.round(happinessComponent + facilityComponent + decorationComponent)));
+
+    // Guest happiness only counts once there are guests to be happy.
+    const earned = activeVisitors === 0
+      ? varietyComponent * 0.4 + sceneryComponent * 0.4
+      : happinessComponent + varietyComponent + sceneryComponent + prestigeComponent;
+    this.state.parkRating = Math.max(0, Math.min(visitorCap, 100, Math.round(earned)));
     this.invalidateSnapshot();
   }
 
@@ -208,7 +300,7 @@ export class EconomySystem {
   }
 
   public setTicketPrice(price: number): void {
-    this.state.ticketPrice = Math.round(Math.max(0, Math.min(price, 50)));
+    this.state.ticketPrice = Math.round(Math.max(0, Math.min(price, MAX_TICKET_PRICE)));
     this.invalidateSnapshot();
     this.notifyListeners();
   }

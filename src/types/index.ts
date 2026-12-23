@@ -108,6 +108,12 @@ export interface SelectedBuildingInfo {
   capacity?: number;
   /** Current number of visitors actively riding (rides only). */
   activeRiders?: number;
+  /** Guests waiting at the gate (rides only). */
+  queueLength?: number;
+  /** What the ride is doing right now (rides only). */
+  ridePhase?: RidePhase;
+  /** Seconds one ride cycle lasts (rides only). */
+  rideDuration?: number;
 }
 
 export interface BuildingData {
@@ -120,6 +126,12 @@ export interface BuildingData {
   unlockRequirement?: string;
 }
 
+/**
+ * A ride runs in cycles: it waits (`idle`), loads the front of its queue
+ * (`boarding`), runs (`running`), and occasionally stops for repairs (`broken`).
+ */
+export type RidePhase = 'idle' | 'boarding' | 'running' | 'broken';
+
 export interface RideData extends BuildingData {
   rideType: RideType;
   capacity: number;
@@ -128,10 +140,14 @@ export interface RideData extends BuildingData {
   funFactor: number;
   intensity: number;
   reliability: number;
+  /** Visitor ids waiting to board, front of the line first. */
   queue: string[];
   accessCell: GridPosition;
-  /** Visitors currently on this ride (maintained by VisitorSystem). */
+  /** Visitors on the current cycle (maintained by RideOperationsSystem). */
   ridersCount: number;
+  phase: RidePhase;
+  /** Seconds left in the current phase. */
+  phaseTimer: number;
 }
 
 export interface ShopData extends BuildingData {
@@ -139,6 +155,10 @@ export interface ShopData extends BuildingData {
   price: number;
   satisfactionEffects: Partial<Record<VisitorNeedType, number>>;
   accessCell: GridPosition;
+  /** Guests that can be served at the same time. */
+  capacity: number;
+  /** Guests being served right now (maintained by VisitorSystem). */
+  customersCount: number;
 }
 
 export interface ServiceData extends BuildingData {
@@ -146,6 +166,10 @@ export interface ServiceData extends BuildingData {
   price: number;
   satisfactionEffects: Partial<Record<VisitorNeedType, number>>;
   accessCell: GridPosition;
+  /** Guests that can be served at the same time. */
+  capacity: number;
+  /** Guests being served right now (maintained by VisitorSystem). */
+  customersCount: number;
 }
 
 export interface DecorationData extends BuildingData {
@@ -177,7 +201,7 @@ export interface VisitorNeeds {
   happiness: number;
 }
 
-export type VisitorMoodKind = 'hunger' | 'thirst' | 'bored' | 'happy' | 'sad' | 'sick' | 'crowded' | 'price' | 'shopping' | 'excited' | 'broke';
+export type VisitorMoodKind = 'hunger' | 'thirst' | 'bored' | 'happy' | 'sad' | 'sick' | 'crowded' | 'price' | 'shopping' | 'excited' | 'broke' | 'waiting';
 
 export interface VisitorThought {
   kind: VisitorMoodKind;
@@ -218,11 +242,17 @@ export interface VisitorData {
    */
   moodMomentum: number;
 
+  /**
+   * Lasting happiness offset from events (overpaying, giving up on a queue, a
+   * fair ride). Added on top of the needs-based score and fades toward 0.
+   */
+  happinessModifier: number;
+
   /** Total seconds spent inside the park. */
   timeInPark: number;
 
   /**
-   * Randomised visit budget in seconds (180â€“300 s).
+   * Randomised visit budget in seconds (see NATURAL_STAY_SECONDS).
    * After this, the visitor gradually raises their own leave threshold.
    */
   naturalLeaveDuration: number;
@@ -238,9 +268,18 @@ export interface EconomyState {
   activeVisitors: number;
   parkRating: number;
   averageHappiness: number;
+  /** Lifetime operating income (tickets and sales). */
   dailyIncome: number;
+  /** Lifetime operating expenses (upkeep and repairs). */
   dailyExpenses: number;
   maintenancePerMinute: number;
+  /** Entry price guests currently consider fair for this park. */
+  fairTicketPrice: number;
+  /** Operating income over the last 60 seconds of park time. */
+  incomePerMinute: number;
+  /** Operating expenses over the last 60 seconds of park time. */
+  expensesPerMinute: number;
+  /** `incomePerMinute - expensesPerMinute`: what the park earns per minute right now. */
   netProfit: number;
   isOpen: boolean;
 }
@@ -300,6 +339,8 @@ export interface ChallengeReward {
 }
 
 export interface ChallengeDefinition {
+  /** For streak challenges: guests that must be inside for the streak to count. */
+  minVisitors?: number;
   id: string;
   title: string;
   description: string;

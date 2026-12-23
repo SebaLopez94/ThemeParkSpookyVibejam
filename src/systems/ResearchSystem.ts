@@ -44,12 +44,32 @@ export class ResearchSystem {
     return this.cachedState;
   }
 
+  /**
+   * Restores research from a save, reconciling it with the current tree so a
+   * save from an older version stays consistent:
+   * - everything a new park starts with is unlocked;
+   * - a project whose buildings are all unlocked already counts as completed,
+   *   so the player is never asked to pay for something they own.
+   */
   public restoreSaveData(state: ResearchState): void {
+    const unlocked = new Set<PlaceableBuildingKind>([...INITIAL_UNLOCKED_BUILDINGS, ...state.unlocked]);
+    const completed = new Set(state.completed);
+    for (const node of this.nodes) {
+      if (completed.has(node.id)) {
+        node.unlocks.forEach(kind => unlocked.add(kind));
+      } else if (node.unlocks.every(kind => unlocked.has(kind))) {
+        completed.add(node.id);
+      }
+    }
+
+    const activeResearchId = state.activeResearchId && !completed.has(state.activeResearchId)
+      ? state.activeResearchId
+      : null;
     this.state = {
-      unlocked: [...state.unlocked],
-      completed: [...state.completed],
-      activeResearchId: state.activeResearchId,
-      remainingTime: state.remainingTime
+      unlocked: [...unlocked],
+      completed: [...completed],
+      activeResearchId,
+      remainingTime: activeResearchId ? state.remainingTime : 0
     };
     this.invalidateState();
     this.notify();

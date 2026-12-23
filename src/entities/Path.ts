@@ -6,7 +6,7 @@ import { sharedTextureLoader } from '../core/AssetLoader';
 // --------------------------------------------------------------------------
 // Shared material — world-UV geometry handles tiling, so no repeat needed.
 // --------------------------------------------------------------------------
-const pathTexture = sharedTextureLoader.load('/models/path.png');
+const pathTexture = sharedTextureLoader.load('/models/path.webp');
 pathTexture.wrapS = THREE.RepeatWrapping;
 pathTexture.wrapT = THREE.RepeatWrapping;
 pathTexture.colorSpace = THREE.SRGBColorSpace;

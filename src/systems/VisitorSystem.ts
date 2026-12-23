@@ -6,9 +6,38 @@ import { Shop } from '../entities/Shop';
 import { Visitor, VisitorKidNumber } from '../entities/Visitor';
 import { PathfindingSystem } from './PathfindingSystem';
 import { VisitorCrowdRenderer } from './VisitorCrowdRenderer';
+import { RideOperationsHost, RideOperationsSystem } from './RideOperationsSystem';
+import {
+  getArrivalsPerMinute,
+  getAttractionPull,
+  getFairTicketPrice,
+  getSpawnIntervalSeconds,
+  getTicketHappinessPenalty,
+} from './ParkDemand';
 import { GridHelper } from '../utils/GridHelper';
-import { GridPosition, ShopType, VisitorNeedType, VisitorThought } from '../types';
+import {
+  GridPosition,
+  RideData,
+  RIDE_SIZES,
+  ServiceData,
+  ShopData,
+  ShopType,
+  VisitorNeedType,
+  VisitorPersonality,
+  VisitorThought
+} from '../types';
 import { isMobile } from '../utils/platform';
+import {
+  HAPPINESS_MODIFIER_HALF_LIFE_SECONDS,
+  MAX_VISITORS_DESKTOP,
+  MAX_VISITORS_MOBILE,
+  QUEUE_ABANDON_HAPPINESS_PENALTY,
+  RESTROOM_SERVICE_SECONDS,
+  RIDE_HAPPINESS_BASE,
+  RIDE_HAPPINESS_PER_FUN,
+  RIDE_OVERPRICED_HAPPINESS_PENALTY,
+  SHOP_SERVICE_SECONDS,
+} from '../data/simulation';
 
 type VisitorTargetType = 'ride' | 'shop' | 'service' | 'wander' | 'exit';
 
@@ -45,6 +74,33 @@ interface TargetCandidate {
   valueScore: number;
   quality: number;
   decorationBonus: number;
+  /** Score lost to the expected wait: a ride's queue or a busy counter. */
+  waitPenalty: number;
+}
+
+/** Queue layout: guests stand three abreast in rows leading away from the ride. */
+const QUEUE_COLUMNS = 3;
+const QUEUE_COLUMN_SPACING = 0.5;
+const QUEUE_ROW_SPACING = 0.5;
+const QUEUE_FIRST_ROW_OFFSET = -0.55;
+
+/** Seconds of expected queueing that cost a ride its full wait penalty. */
+const WAIT_PENALTY_SECONDS = 110;
+const WAIT_PENALTY_MAX = 0.45;
+const BUSY_COUNTER_PENALTY = 0.3;
+/** A guest this happy who runs out of money leaves pleased rather than complaining. */
+const SATISFIED_LEAVER_HAPPINESS = 55;
+
+/**
+ * How well a ride's intensity suits a guest: thrill seekers want it wild,
+ * relaxers want it gentle. Scales both how much they want the ride and how
+ * much fun they get out of it.
+ */
+function getIntensityFit(personality: VisitorPersonality, intensity: number): number {
+  const level = intensity / 100;
+  if (personality === 'thrill_seeker') return 0.8 + level * 0.55;
+  if (personality === 'relaxer') return 1.3 - level * 0.55;
+  return 0.9;
 }
 
 const MSG_SICK = ["I think I'm gonna hurl... 🤢", "This place feels gross.", "My stomach hurts.", "I need to sit down."];
@@ -52,6 +108,7 @@ const MSG_HUNGER = ["I'm absolutely starving.", "I need a snack, ASAP.", "Where 
 const MSG_THIRST = ["I'm so parched.", "I really need a drink.", "Where can I get some water? 💧", "Dying of thirst here."];
 const MSG_BORED = ["This park needs more thrilling rides. 🎢", "I'm getting kind of bored.", "Is there anything fun to do?", "I expected more action."];
 const MSG_SAD = ["I'm not having a great time. 😔", "This park is a letdown.", "I wish I went somewhere else.", "Just want to go home."];
+const MSG_SPENT = ["Spent it all, and it was worth it!", "What a night. Time to head home.", "My wallet is empty and I regret nothing. 🎃", "Great park. I'll be back with more cash!"];
 const MSG_BROKE = ["I'm completely out of cash.", "Everything is so expensive... 💸", "I spent all my money!", "Can't afford anything else."];
 const MSG_EXCITED = ["This ride looks insanely fun! 🤩", "I love the spooky vibes here!", "Frankenstein is hilarious!", "This park is absolutely amazing!", "I'm having the time of my life!"];
 const MSG_HAPPY = ["This place is great!", "I love the atmosphere! 🦇", "Best theme park ever!", "So glad I came here today.", "This park is something else!", "Having a great time here.", "Totally worth the visit."];
@@ -61,13 +118,18 @@ const MSG_FOOD = ["This burger is amazing! 🍔", "Yum, so delicious!", "Best fo
 const MSG_DRINK = ["So refreshing! 🥤", "Ah, just what I needed.", "Best drink ever.", "I was so thirsty!"];
 const MSG_GIFT = ["I love this souvenir! 🛍️", "Can't wait to show this off.", "This is so cool!", "Money well spent."];
 const MSG_RIDE_GREAT = ["That was INCREDIBLE! 🎢", "I need to go again!", "Best ride in the park!", "My heart is still racing!", "That was worth every penny!"];
+const MSG_QUEUE_LONG = ["This line is barely moving. ⏳", "How long is this queue?", "Still waiting...", "They need another ride like this."];
+const MSG_QUEUE_QUIT = ["Forget it, I'm not waiting any longer!", "This queue is ridiculous. 😤", "I give up on this ride.", "Too slow. I'm out of this line."];
+const MSG_QUEUE_FULL = ["The line is way too long.", "No way I'm joining that queue.", "Maybe later, it's packed."];
+const MSG_COUNTER_BUSY = ["Too many people at the counter.", "This place is packed, I'll come back.", "Can't even get served here."];
+const MSG_RIDE_BROKEN = ["The ride just broke down!", "Seriously? Out of order?", "I waited for nothing."];
 const MSG_RIDE_OK = ["Not bad, actually.", "That was pretty fun!", "Glad I tried that.", "Could have been wilder, but okay.", "I'd ride that again.", "Decent ride, honestly.", "Better than I expected!"];
 
 function pickMsg(arr: string[]): string {
   return arr[Math.floor(Math.random() * arr.length)];
 }
 
-export class VisitorSystem {
+export class VisitorSystem implements RideOperationsHost {
   private visitors: Map<string, Visitor> = new Map();
   private visitorTargets: Map<string, VisitorTarget> = new Map();
   private visitorDecisionCooldowns: Map<string, number> = new Map();
@@ -84,9 +146,9 @@ export class VisitorSystem {
   private visitorIdCounter = 0;
   private firstGuestModelIndex = 0;
   private readonly firstGuestModelOrder: VisitorKidNumber[] = [1, 2, 3];
-  // Mobile: 20 visitors use only shared fallback meshes (no GLTF/SkinnedMesh),
-  // keeping GPU + RAM well within the browser's tab-kill threshold.
-  private readonly maxVisitors = isMobile() ? 20 : 200;
+  // Bodies are instanced, so the per-visitor cost is the simulation plus one
+  // emoji sprite; the mobile cap stays conservative for low-end phones.
+  private readonly maxVisitors = isMobile() ? MAX_VISITORS_MOBILE : MAX_VISITORS_DESKTOP;
   private densityMapCache: Map<number, number> = new Map();
   private densityRefreshTimer = 0;
   private readonly densityRefreshInterval = 0.25;
@@ -137,13 +199,20 @@ export class VisitorSystem {
   private readonly visitorsLeaving = new Set<string>();
   private static readonly STUCK_TIMEOUT = 8; // seconds before forced despawn
 
-  /** Maps visitor ID → ride ID for visitors currently on a ride. Used to track ridersCount. */
-  private readonly _visitorOnRide = new Map<string, string>();
+  /** Runs every ride's queue → board → run cycle. */
+  private readonly rideOps: RideOperationsSystem;
+  /** Visitor id → the ride whose line they stand in. */
+  private readonly _visitorQueuedAt = new Map<string, Ride>();
+  /** Visitor id → the shop or service serving them. Used to track customersCount. */
+  private readonly _visitorAtCounter = new Map<string, ShopData | ServiceData>();
+  /** Cheapest thing on sale this step; a guest with less than this has nothing left to buy. */
+  private cheapestPrice = 0;
+  /** Entities of the step being simulated; valid only inside update(). */
+  private entities: SimulationEntities | null = null;
 
   /**
-   * Current frame timestamp (performance.now()/1000), set once at the top of
-   * update() and reused by all methods called within the same tick.
-   * Eliminates canUseRide() calling performance.now() up to 7×200=1400 times/sec.
+   * Park time in seconds. Advanced by the simulation step, never read from the
+   * wall clock, so pause and fast-forward apply to every cooldown and timer.
    */
   private frameNow = 0;
 
@@ -153,6 +222,8 @@ export class VisitorSystem {
   public onVisitorSpend: ((amount: number) => void) | null = null;
   public onVisitorThought: ((thought: import('../types').FeedMessage) => void) | null = null;
   public onParkWideEvent: ((event: import('../types').FeedMessage) => void) | null = null;
+  /** A ride stopped for repairs; `repairCost` is what the park owes for it. */
+  public onRideBreakdown: ((ride: RideData, repairCost: number) => void) | null = null;
   private lastGlobalThoughtTime = 0;
 
   // Leave-spike detection
@@ -197,10 +268,15 @@ export class VisitorSystem {
     }
   }
 
-  constructor(scene: THREE.Scene, pathfinding: PathfindingSystem) {
+  constructor(scene: THREE.Scene, pathfinding: PathfindingSystem, random: () => number = Math.random) {
     this.scene = scene;
     this.pathfinding = pathfinding;
     this.crowd = new VisitorCrowdRenderer(scene, this.maxVisitors);
+    this.rideOps = new RideOperationsSystem(random);
+  }
+
+  public getMaxVisitors(): number {
+    return this.maxVisitors;
   }
 
   public setEntrancePosition(position: GridPosition): void {
@@ -208,6 +284,9 @@ export class VisitorSystem {
   }
 
   public update(deltaTime: number, entities: SimulationEntities): void {
+    this.entities = entities;
+    this.frameNow += deltaTime;
+
     if (this.restoreSpawnRemaining > 0) {
       this.restoreSpawnTimer += deltaTime;
       while (
@@ -237,6 +316,11 @@ export class VisitorSystem {
       entities.services.forEach(s => this.servicesById.set(s.data.id, s));
     }
 
+    this.cheapestPrice = this.findCheapestPrice(entities);
+
+    // Rides first: guests that board this step are already riding when their own update runs.
+    this.rideOps.update(deltaTime, entities.rides, this);
+
     this.spawnTimer += deltaTime;
     if (entities.isOpen && this.spawnTimer >= this.spawnInterval && this.visitors.size < this.maxVisitors) {
       this.spawnVisitor(false);
@@ -252,11 +336,10 @@ export class VisitorSystem {
     const densityMap = this.densityMapCache;
     this.toRemoveBuffer.length = 0;
     const toRemove = this.toRemoveBuffer;
-    // Compute once per frame — reused by all visitor methods called this tick.
-    const now = performance.now() / 1000;
-    this.frameNow = now;
-    // Math.pow(0.995, deltaTime*60) computed once — eliminates 200 Math.pow calls/frame.
+    const now = this.frameNow;
+    // Decay factors computed once per step — not once per visitor.
     const moodDecay = Math.pow(0.995, deltaTime * 60);
+    const modifierDecay = Math.pow(0.5, deltaTime / HAPPINESS_MODIFIER_HALF_LIFE_SECONDS);
 
     const gridScratch = this._visitorGridPosScratch;
     this.visitors.forEach((visitor, id) => {
@@ -264,17 +347,18 @@ export class VisitorSystem {
       const visitorGridPos = GridHelper.worldToGridInto(visitor.data.position, gridScratch);
       const localHygieneSupport = entities.getLocalHygieneBonus(visitorGridPos);
       const hygieneDecayMultiplier = THREE.MathUtils.clamp(1 - localHygieneSupport / 100, 0.35, 1);
-      visitor.update(deltaTime, hygieneDecayMultiplier, now, moodDecay);
+      visitor.update(deltaTime, hygieneDecayMultiplier, now, moodDecay, modifierDecay);
 
-      // Decrement ridersCount when a ride activity finishes
-      const onRideId = this._visitorOnRide.get(id);
-      if (onRideId !== undefined && visitor.data.currentActivity !== 'ride') {
-        this._visitorOnRide.delete(id);
-        const ride = this.ridesById.get(onRideId);
-        if (ride) ride.data.ridersCount = Math.max(0, ride.data.ridersCount - 1);
+      // Free the counter spot once the purchase is over.
+      const counter = this._visitorAtCounter.get(id);
+      if (counter !== undefined && visitor.data.currentActivity !== 'shop' && visitor.data.currentActivity !== 'service') {
+        this._visitorAtCounter.delete(id);
+        counter.customersCount = Math.max(0, counter.customersCount - 1);
       }
 
       this.tryShowAmbientMood(visitor, now);
+
+      if (visitor.isQueueing && this.keepQueueing(visitor, entities)) return;
 
       const distToEntrance = Math.abs(visitorGridPos.x - this.entrancePosition.x) + Math.abs(visitorGridPos.z - this.entrancePosition.z);
       if (this.visitorsLeaving.has(id)) {
@@ -293,7 +377,8 @@ export class VisitorSystem {
       }
 
       if (!visitor.data.currentActivity) {
-        if (visitor.data.needs.money <= 0) {
+        // Out of money, or with too little left for anything the park sells: time to go home.
+        if (visitor.data.needs.money <= 0 || visitor.data.needs.money < this.cheapestPrice) {
           if (distToEntrance < 2) {
             toRemove.push(id);
             return;
@@ -342,7 +427,7 @@ export class VisitorSystem {
 
         const target = this.visitorTargets.get(id);
         if (target) {
-          if (this.handleArrival(visitor, target, entities, densityMap, visitorGridPos)) {
+          if (this.handleArrival(visitor, target, densityMap, visitorGridPos)) {
             toRemove.push(id);
             return;
           }
@@ -403,7 +488,6 @@ export class VisitorSystem {
   private handleArrival(
     visitor: Visitor,
     target: VisitorTarget,
-    entities: SimulationEntities,
     densityMap: Map<number, number>,
     visitorGridPos: GridPosition
   ): boolean {
@@ -420,32 +504,28 @@ export class VisitorSystem {
 
       visitor.faceWorldPosition(ride.mesh.position);
 
+      if (!this.rideOps.canJoin(ride.data)) {
+        // Broken down or the line is full: try something else for a while.
+        visitor.avoidRide(ride.data.id, this.frameNow);
+        this.showPriorityMood(visitor, {
+          kind: 'waiting',
+          emoji: '⏳',
+          message: pickMsg(ride.data.phase === 'broken' ? MSG_RIDE_BROKEN : MSG_QUEUE_FULL),
+          duration: 2.0,
+        });
+        visitor.adjustHappiness(-2);
+        return false;
+      }
+
       const fairness = this.getPriceFairness(ride.data.price, ride.data.valueScore, ride.data.quality);
       if (!this.acceptPrice(visitor, fairness, 'price')) return false;
-      if (visitor.spendMoney(ride.data.price)) {
-        this.onVisitorSpend?.(ride.data.price);
-        const decorBonus = Math.min(entities.getLocalDecorationBonus(ride.data.accessCell), 20);
-        const funBoost = Math.min(100, ride.data.funFactor * (ride.data.quality / 60) + decorBonus);
-        visitor.boostFun(funBoost);
-        visitor.markRideUsed(ride.data.id, this.frameNow);
-        if (fairness < 0.45) visitor.adjustHappiness(-6);
-        else visitor.adjustHappiness(3); // positive memory from a fair ride
-        // Only ~25% of rides produce a feed thought — great rides have a higher chance.
-        // No force: canShowMood gates per-visitor cooldown so the sprite work isn't wasted.
-        const isGreat = funBoost > 55;
-        const rideThoughtChance = isGreat ? 0.32 : 0.14;
-        if (Math.random() < rideThoughtChance) {
-          this.applyMood(visitor, {
-            kind: isGreat ? 'excited' : 'happy',
-            emoji: '🎢',
-            message: isGreat ? pickMsg(MSG_RIDE_GREAT) : pickMsg(MSG_RIDE_OK),
-            duration: 2.0,
-          }, { cooldownSeconds: 30 }, this.frameNow);
-        }
-        visitor.startActivity('ride', ride.data.duration);
-        this._visitorOnRide.set(visitor.data.id, ride.data.id);
-        ride.data.ridersCount += 1;
-      }
+      if (visitor.data.needs.money < ride.data.price) return false;
+
+      // The ticket is paid at boarding; until then the guest waits in line.
+      this.rideOps.join(ride.data, visitor.data.id);
+      this._visitorQueuedAt.set(visitor.data.id, ride);
+      visitor.startQueueing();
+      this.placeQueue(ride);
       return false;
     }
 
@@ -453,11 +533,14 @@ export class VisitorSystem {
       const shop = this.shopsById.get(target.id);
       if (!shop) return false;
 
+      if (this.turnAwayFromBusyCounter(visitor, shop.data)) return false;
+
       const fairness = this.getPriceFairness(shop.data.price, shop.data.valueScore, shop.data.quality);
       if (!this.acceptPrice(visitor, fairness, 'price')) return false;
       if (visitor.spendMoney(shop.data.price)) {
         visitor.faceWorldPosition(shop.mesh.position);
         this.onVisitorSpend?.(shop.data.price);
+        this.occupyCounter(visitor, shop.data);
         // Avoid Object.entries() + forEach() allocation — iterate keys directly.
         for (const key in shop.data.satisfactionEffects) {
           visitor.boostNeed(key as VisitorNeedType, (shop.data.satisfactionEffects as Record<string, number>)[key] ?? 0);
@@ -475,9 +558,9 @@ export class VisitorSystem {
           kind: 'shopping',
           emoji: this.getShopActivityEmoji(shop.data.shopType),
           message: shoppingMsg,
-          duration: 10,
+          duration: SHOP_SERVICE_SECONDS,
         }, { force: true, cooldownSeconds: 2 }, this.frameNow);
-        visitor.startActivity('shop', 10);
+        visitor.startActivity('shop', SHOP_SERVICE_SECONDS);
       }
       return false;
     }
@@ -486,11 +569,14 @@ export class VisitorSystem {
       const service = this.servicesById.get(target.id);
       if (!service) return false;
 
+      if (this.turnAwayFromBusyCounter(visitor, service.data)) return false;
+
       const fairness = this.getPriceFairness(service.data.price, service.data.valueScore, service.data.quality);
       if (!this.acceptPrice(visitor, fairness, 'price')) return false;
       if (visitor.spendMoney(service.data.price)) {
         visitor.faceWorldPosition(service.mesh.position);
         this.onVisitorSpend?.(service.data.price);
+        this.occupyCounter(visitor, service.data);
         for (const key in service.data.satisfactionEffects) {
           visitor.boostNeed(key as VisitorNeedType, (service.data.satisfactionEffects as Record<string, number>)[key] ?? 0);
         }
@@ -499,9 +585,9 @@ export class VisitorSystem {
           kind: 'shopping',
           emoji: '🚻',
           message: 'Using the restroom.',
-          duration: 8,
+          duration: RESTROOM_SERVICE_SECONDS,
         }, { force: true, cooldownSeconds: 2 }, this.frameNow);
-        visitor.startActivity('service', 8);
+        visitor.startActivity('service', RESTROOM_SERVICE_SECONDS);
       }
       return false;
     }
@@ -520,6 +606,183 @@ export class VisitorSystem {
     return false;
   }
 
+  // ── Queues ────────────────────────────────────────────────────────────────
+
+  /**
+   * Handles a guest standing in a ride's line.
+   * @returns true while they keep waiting; false once they are out of the line
+   *          and the normal decision logic should take over.
+   */
+  private keepQueueing(visitor: Visitor, entities: SimulationEntities): boolean {
+    const id = visitor.data.id;
+    const ride = this._visitorQueuedAt.get(id);
+
+    // The ride was demolished or moved while they waited.
+    if (!ride || this.ridesById.get(ride.data.id) !== ride) {
+      this._visitorQueuedAt.delete(id);
+      visitor.stopQueueing();
+      return false;
+    }
+
+    if (!entities.isOpen) {
+      this.leaveQueue(visitor, ride);
+      return false;
+    }
+
+    if (visitor.queueWait > visitor.queuePatience) {
+      this.leaveQueue(visitor, ride);
+      visitor.avoidRide(ride.data.id, this.frameNow);
+      visitor.adjustHappiness(-QUEUE_ABANDON_HAPPINESS_PENALTY);
+      this.applyMood(visitor, {
+        kind: 'waiting',
+        emoji: '😤',
+        message: pickMsg(ride.data.phase === 'broken' ? MSG_RIDE_BROKEN : MSG_QUEUE_QUIT),
+        duration: 2.2,
+      }, { force: true, cooldownSeconds: 6 }, this.frameNow);
+      return false;
+    }
+
+    // Past half their patience they start to grumble, visibly and in the feed.
+    if (
+      visitor.queueWait > visitor.queuePatience * 0.5 &&
+      Math.random() < 0.004 &&
+      visitor.canShowMood('waiting', this.frameNow)
+    ) {
+      this.applyMood(visitor, { kind: 'waiting', emoji: '⏳', message: pickMsg(MSG_QUEUE_LONG), duration: 2.0 });
+    }
+    return true;
+  }
+
+  private leaveQueue(visitor: Visitor, ride: Ride): void {
+    this.rideOps.leave(ride.data, visitor.data.id);
+    this._visitorQueuedAt.delete(visitor.data.id);
+    visitor.stopQueueing();
+    this.placeQueue(ride);
+  }
+
+  /**
+   * Gives every guest in a ride's line a spot to stand on: rows of three that
+   * start at the gate and lead away from the ride.
+   */
+  private placeQueue(ride: Ride): void {
+    const data = ride.data;
+    const size = RIDE_SIZES[data.rideType];
+    const access = data.accessCell;
+
+    // Unit axis from the ride's footprint out through its access cell.
+    const nearestX = Math.max(data.position.x, Math.min(access.x, data.position.x + size.width - 1));
+    const nearestZ = Math.max(data.position.z, Math.min(access.z, data.position.z + size.height - 1));
+    let outX = access.x - nearestX;
+    let outZ = access.z - nearestZ;
+    if (outX === 0 && outZ === 0) outZ = 1;
+
+    const gate = GridHelper.gridToWorld(access);
+    const faceX = ride.mesh.position.x;
+    const faceZ = ride.mesh.position.z;
+
+    for (let i = 0; i < data.queue.length; i++) {
+      const visitor = this.visitors.get(data.queue[i]);
+      if (!visitor) continue;
+      const along = QUEUE_FIRST_ROW_OFFSET + Math.floor(i / QUEUE_COLUMNS) * QUEUE_ROW_SPACING;
+      const across = ((i % QUEUE_COLUMNS) - 1) * QUEUE_COLUMN_SPACING;
+      // (-outZ, outX) is perpendicular to the outward axis.
+      visitor.setQueueSpot(
+        gate.x + outX * along - outZ * across,
+        gate.z + outZ * along + outX * across,
+        faceX,
+        faceZ
+      );
+    }
+  }
+
+  // ── RideOperationsHost ────────────────────────────────────────────────────
+
+  public boardVisitor(rideData: RideData, visitorId: string): boolean {
+    const visitor = this.visitors.get(visitorId);
+    if (!visitor || !visitor.isQueueing) return false;
+
+    this._visitorQueuedAt.delete(visitorId);
+    visitor.stopQueueing();
+    // The price may have gone up while they waited.
+    if (!visitor.spendMoney(rideData.price)) return false;
+    this.onVisitorSpend?.(rideData.price);
+
+    const decorBonus = Math.min(this.entities?.getLocalDecorationBonus(rideData.accessCell) ?? 0, 20);
+    const fit = getIntensityFit(visitor.data.personality, rideData.intensity);
+    const funBoost = Math.min(100, rideData.funFactor * (rideData.quality / 60) * (0.5 + 0.5 * fit) + decorBonus);
+    visitor.boostFun(funBoost);
+    visitor.markRideUsed(rideData.id, this.frameNow);
+
+    const fairness = this.getPriceFairness(rideData.price, rideData.valueScore, rideData.quality);
+    visitor.adjustHappiness(
+      fairness < 0.45 ? -RIDE_OVERPRICED_HAPPINESS_PENALTY : RIDE_HAPPINESS_BASE + funBoost * RIDE_HAPPINESS_PER_FUN
+    );
+
+    // Only some rides produce a feed thought — great rides more often.
+    const isGreat = funBoost > 55;
+    if (Math.random() < (isGreat ? 0.32 : 0.14)) {
+      this.applyMood(visitor, {
+        kind: isGreat ? 'excited' : 'happy',
+        emoji: '🎢',
+        message: isGreat ? pickMsg(MSG_RIDE_GREAT) : pickMsg(MSG_RIDE_OK),
+        duration: 2.0,
+      }, { cooldownSeconds: 30 }, this.frameNow);
+    }
+    visitor.startActivity('ride', rideData.duration);
+    return true;
+  }
+
+  public onQueueChanged(rideData: RideData): void {
+    const ride = this.ridesById.get(rideData.id);
+    if (ride) this.placeQueue(ride);
+  }
+
+  public onBreakdown(rideData: RideData, repairCost: number): void {
+    this.onRideBreakdown?.(rideData, repairCost);
+  }
+
+  public onRepaired(): void {
+    // Nothing to do: the ride takes its queue again on the next step.
+  }
+
+  // ── Counters ──────────────────────────────────────────────────────────────
+
+  /** A shop or service with every spot taken turns the guest away. */
+  private turnAwayFromBusyCounter(visitor: Visitor, counter: ShopData | ServiceData): boolean {
+    if (counter.customersCount < counter.capacity) return false;
+    this.showPriorityMood(visitor, {
+      kind: 'crowded',
+      emoji: '😤',
+      message: pickMsg(MSG_COUNTER_BUSY),
+      duration: 1.9,
+    });
+    visitor.adjustHappiness(-2);
+    return true;
+  }
+
+  private occupyCounter(visitor: Visitor, counter: ShopData | ServiceData): void {
+    counter.customersCount += 1;
+    this._visitorAtCounter.set(visitor.data.id, counter);
+  }
+
+  /** Lowest price of anything on sale, or 0 when the park sells nothing. */
+  private findCheapestPrice(entities: SimulationEntities): number {
+    let cheapest = Infinity;
+    for (let i = 0; i < entities.rides.length; i++) {
+      const price = entities.rides[i].data.price;
+      if (price > 0 && price < cheapest) cheapest = price;
+    }
+    for (let i = 0; i < entities.shops.length; i++) {
+      const price = entities.shops[i].data.price;
+      if (price > 0 && price < cheapest) cheapest = price;
+    }
+    for (let i = 0; i < entities.services.length; i++) {
+      const price = entities.services[i].data.price;
+      if (price > 0 && price < cheapest) cheapest = price;
+    }
+    return cheapest === Infinity ? 0 : cheapest;
+  }
+
   private sendVisitorToExit(visitor: Visitor, currentGridPos: GridPosition, reason: 'broke' | 'unhappy' | 'leaving'): boolean {
     if (!this.pathfinding.hasPath(currentGridPos) || !this.pathfinding.hasPath(this.entrancePosition)) {
       return false;
@@ -534,7 +797,10 @@ export class VisitorSystem {
     this.visitorDecisionCooldowns.delete(visitor.data.id);
     this.visitorStuckTimers.delete(visitor.data.id);
 
-    if (reason === 'broke') {
+    if (reason === 'broke' && visitor.data.needs.happiness >= SATISFIED_LEAVER_HAPPINESS) {
+      // Spending the whole budget is a good visit, not a complaint.
+      this.showPriorityMood(visitor, { kind: 'happy', emoji: '👋', message: pickMsg(MSG_SPENT), duration: 2.0 });
+    } else if (reason === 'broke') {
       this.showPriorityMood(visitor, {
         kind: 'broke',
         emoji: '\u{1F614}',
@@ -581,7 +847,14 @@ export class VisitorSystem {
 
     const id = `visitor_${this.visitorIdCounter++}`;
     const forcedKidNumber = isRestoreSpawn ? undefined : this.firstGuestModelOrder[this.firstGuestModelIndex++];
-    const visitor = new Visitor(id, this.entrancePosition, forcedKidNumber);
+    const visitor = new Visitor(id, this.entrancePosition, this.frameNow, forcedKidNumber);
+    if (!isRestoreSpawn && this.entities) {
+      // The ticket comes out of the guest's own pocket, and an overpriced one sours the visit.
+      const entities = this.entities;
+      const pull = getAttractionPull(entities.rides, entities.shops.length, entities.services.length);
+      const fairPrice = getFairTicketPrice(entities.parkRating, pull);
+      visitor.payEntryTicket(entities.ticketPrice, getTicketHappinessPenalty(entities.ticketPrice, fairPrice));
+    }
     this.visitors.set(id, visitor);
     this.visitorDecisionCooldowns.set(id, 0);
     this.scene.add(visitor.mesh);
@@ -594,16 +867,9 @@ export class VisitorSystem {
   }
 
   private getNextSpawnInterval(entities: SimulationEntities): number {
-    const ratingFactor = THREE.MathUtils.clamp(entities.parkRating / 100, 0.1, 1);
-    const fairTicket = 4 + ratingFactor * 12;
-    const priceDemand = entities.ticketPrice <= fairTicket
-      ? 1.08
-      : THREE.MathUtils.clamp(fairTicket / Math.max(entities.ticketPrice, 1), 0.38, 1);
-    const parkDemand = THREE.MathUtils.clamp(0.55 + ratingFactor * 0.9, 0.55, 1.35);
-    const demand = parkDemand * priceDemand;
-    const baseInterval = 10 + Math.random() * 8;
-
-    return THREE.MathUtils.clamp(baseInterval / demand, 5.5, 24);
+    const pull = getAttractionPull(entities.rides, entities.shops.length, entities.services.length);
+    const arrivals = getArrivalsPerMinute(entities.parkRating, pull, entities.ticketPrice);
+    return getSpawnIntervalSeconds(arrivals, Math.random());
   }
 
   private assignNewActivity(
@@ -662,19 +928,21 @@ export class VisitorSystem {
     if (funNeed < 0.12) return null;
 
     const p = visitor.data.personality;
-    const personalityMult = p === 'thrill_seeker' ? 1.4 : p === 'foodie' ? 0.85 : 1.0;
 
     // Reuse pre-allocated scratch array + object pool — zero allocations per decision.
     const rideCandidates = this._rideCandidates;
     rideCandidates.length = 0;
     for (const ride of rides) {
       if (!visitor.canUseRide(ride.data.id, this.frameNow)) continue;
+      // Broken down, or the line is as long as it gets.
+      if (!this.rideOps.canJoin(ride.data)) continue;
+      const personalityMult = getIntensityFit(p, ride.data.intensity);
       const useCount = visitor.data.rideUseCounts[ride.data.id] ?? 0;
       const varietyPenalty = Math.min(useCount * 0.12, 0.4);
       const idx = rideCandidates.length;
       // Grow pool lazily on first few playthroughs, then always reuses.
       if (idx >= this._rideCandidatePool.length) {
-        this._rideCandidatePool.push({ id: '', type: 'ride', accessCell: { x: 0, z: 0 }, baseNeedScore: 0, price: 0, valueScore: 0, quality: 0, decorationBonus: 0 });
+        this._rideCandidatePool.push({ id: '', type: 'ride', accessCell: { x: 0, z: 0 }, baseNeedScore: 0, price: 0, valueScore: 0, quality: 0, decorationBonus: 0, waitPenalty: 0 });
       }
       const c = this._rideCandidatePool[idx];
       c.id = ride.data.id;
@@ -685,6 +953,7 @@ export class VisitorSystem {
       c.valueScore = ride.data.valueScore;
       c.quality = ride.data.quality;
       c.decorationBonus = getLocalDecorationBonus(ride.data.accessCell);
+      c.waitPenalty = Math.min(this.rideOps.estimateWaitSeconds(ride.data) / WAIT_PENALTY_SECONDS, 1) * WAIT_PENALTY_MAX;
       rideCandidates.push(c);
     }
     return this.pickBestTarget(rideCandidates, current, visitor, densityMap);
@@ -725,7 +994,7 @@ export class VisitorSystem {
       }
       const idx = shopCandidates.length;
       if (idx >= this._shopCandidatePool.length) {
-        this._shopCandidatePool.push({ id: '', type: 'shop', accessCell: { x: 0, z: 0 }, baseNeedScore: 0, price: 0, valueScore: 0, quality: 0, decorationBonus: 0 });
+        this._shopCandidatePool.push({ id: '', type: 'shop', accessCell: { x: 0, z: 0 }, baseNeedScore: 0, price: 0, valueScore: 0, quality: 0, decorationBonus: 0, waitPenalty: 0 });
       }
       const c = this._shopCandidatePool[idx];
       c.id = shop.data.id;
@@ -736,6 +1005,7 @@ export class VisitorSystem {
       c.valueScore = shop.data.valueScore;
       c.quality = shop.data.quality;
       c.decorationBonus = getLocalDecorationBonus(shop.data.accessCell);
+      c.waitPenalty = shop.data.customersCount >= shop.data.capacity ? BUSY_COUNTER_PENALTY : 0;
       shopCandidates.push(c);
     }
     return this.pickBestTarget(shopCandidates, current, visitor, densityMap);
@@ -756,7 +1026,7 @@ export class VisitorSystem {
     for (const service of services) {
       const idx = serviceCandidates.length;
       if (idx >= this._serviceCandidatePool.length) {
-        this._serviceCandidatePool.push({ id: '', type: 'service', accessCell: { x: 0, z: 0 }, baseNeedScore: 0, price: 0, valueScore: 0, quality: 0, decorationBonus: 0 });
+        this._serviceCandidatePool.push({ id: '', type: 'service', accessCell: { x: 0, z: 0 }, baseNeedScore: 0, price: 0, valueScore: 0, quality: 0, decorationBonus: 0, waitPenalty: 0 });
       }
       const c = this._serviceCandidatePool[idx];
       c.id = service.data.id;
@@ -767,6 +1037,7 @@ export class VisitorSystem {
       c.valueScore = Math.max(1, service.data.valueScore);
       c.quality = service.data.quality;
       c.decorationBonus = 0;
+      c.waitPenalty = service.data.customersCount >= service.data.capacity ? BUSY_COUNTER_PENALTY : 0;
       serviceCandidates.push(c);
     }
     return this.pickBestTarget(serviceCandidates, current, visitor, densityMap);
@@ -799,7 +1070,7 @@ export class VisitorSystem {
       const travelPenalty = Math.min(manhattanDist / 30, 0.45);
       const densityPenalty = Math.min(density * 0.08, 0.32) * crowdSensitivity;
       const decorBonus = Math.min(candidate.decorationBonus / 40, 0.18);
-      const score = candidate.baseNeedScore * 0.6 + fairness * 0.25 + decorBonus - travelPenalty - densityPenalty;
+      const score = candidate.baseNeedScore * 0.6 + fairness * 0.25 + decorBonus - travelPenalty - densityPenalty - candidate.waitPenalty;
 
       if (score > bestHeuristicScore) {
         bestHeuristicScore = score;
@@ -851,7 +1122,6 @@ export class VisitorSystem {
     const r = Math.random();
 
     // Inline checks — no array allocation. Each branch short-circuits as soon as one mood fires.
-    // now passed in — no extra performance.now() call per canShowMood check.
     const sickSeverity = THREE.MathUtils.clamp((18 - needs.hygiene) / 14, 0, 1);
     if (sickSeverity > 0 && visitor.canShowMood('sick', now) && r < 0.003 + sickSeverity * 0.012) {
       this.applyMood(visitor, { kind: 'sick', emoji: '🤢', message: pickMsg(MSG_SICK), duration: 2.1 });
@@ -926,11 +1196,13 @@ export class VisitorSystem {
     const visitor = this.visitors.get(id);
     if (!visitor) return;
 
-    const onRideId = this._visitorOnRide.get(id);
-    if (onRideId !== undefined) {
-      this._visitorOnRide.delete(id);
-      const ride = this.ridesById.get(onRideId);
-      if (ride) ride.data.ridersCount = Math.max(0, ride.data.ridersCount - 1);
+    const queuedAt = this._visitorQueuedAt.get(id);
+    if (queuedAt !== undefined) this.leaveQueue(visitor, queuedAt);
+
+    const counter = this._visitorAtCounter.get(id);
+    if (counter !== undefined) {
+      this._visitorAtCounter.delete(id);
+      counter.customersCount = Math.max(0, counter.customersCount - 1);
     }
 
     this.scene.remove(visitor.mesh);
@@ -965,7 +1237,9 @@ export class VisitorSystem {
     this.visitorDecisionCooldowns.clear();
     this.visitorStuckTimers.clear();
     this.visitorsLeaving.clear();
-    this._visitorOnRide.clear();
+    this._visitorQueuedAt.clear();
+    this._visitorAtCounter.clear();
+    this.frameNow = 0;
     this.spawnTimer = 0;
     this.spawnInterval = 4 + Math.random() * 3;
     this.firstGuestModelIndex = 0;
@@ -974,6 +1248,16 @@ export class VisitorSystem {
     this.densityMapCache.clear();
     this.densityRefreshTimer = 0;
     this.crowd.reset();
+  }
+
+  /** Loads the visitor models ahead of the first spawn. */
+  public preloadVisuals(): Promise<void> {
+    return this.crowd.preload();
+  }
+
+  /** Textures the renderer should upload during warm-up. */
+  public getWarmupTextures(): THREE.Texture[] {
+    return this.crowd.getTextures();
   }
 
   /** Removes every visitor and frees the shared crowd models. */

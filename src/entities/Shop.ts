@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GridPosition, ShopData, BuildingType, ShopType } from '../types';
 import { GridHelper, GRID_SIZE } from '../utils/GridHelper';
 import { getBuildingCatalogItem } from '../data/buildings';
+import { SHOP_CAPACITY } from '../data/buildingEconomy';
 import { loadBuildingGLTF } from '../core/AssetLoader';
 
 // Shared fallback primitive geometries & materials (only used when GLB fails to load)
@@ -42,6 +43,8 @@ export class Shop {
       valueScore: config.valueScore,
       satisfactionEffects: this.getSatisfactionEffects(shopType),
       accessCell,
+      capacity: SHOP_CAPACITY[shopType],
+      customersCount: 0,
       unlockRequirement: config.unlockRequirement
     };
 

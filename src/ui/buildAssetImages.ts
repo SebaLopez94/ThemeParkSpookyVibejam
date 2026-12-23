@@ -7,22 +7,22 @@ import {
 } from '../types';
 
 const BUILD_ASSET_IMAGE_BY_KIND: Partial<Record<PlaceableBuildingKind, string>> = {
-  [RideType.CAROUSEL]: '/models/carusel.png',
-  [RideType.FERRIS_WHEEL]: '/models/noria.png',
-  [RideType.ROLLER_COASTER]: '/models/rusa.png',
-  [RideType.PIRATE_SHIP]: '/models/pirate_ship.png',
-  [RideType.KRAKEN_RIDE]: '/models/kraken.png',
-  [RideType.INFERNAL_TOWER]: '/models/infernal_tower.png',
-  [ShopType.FOOD_STALL]: '/models/food.png',
-  [ShopType.DRINK_STAND]: '/models/drinks.png',
-  [ShopType.GIFT_SHOP]: '/models/gift.png',
-  [ServiceType.RESTROOM]: '/models/wc.png',
-  [DecorationType.SPOOKY_TREE]: '/models/tree.png',
-  [DecorationType.PUMPKIN]: '/models/pumpkin.png',
-  [DecorationType.LANTERN]: '/models/lantern.png',
-  [DecorationType.TRASH_CUBE]: '/models/trash_cube.png',
-  [DecorationType.SKELETON_DECORATION]: '/models/skeleton_decoration.png',
-  [DecorationType.FRANKENSTEIN_DECORATION]: '/models/frankenstein_decoration.png',
+  [RideType.CAROUSEL]: '/models/carusel.webp',
+  [RideType.FERRIS_WHEEL]: '/models/noria.webp',
+  [RideType.ROLLER_COASTER]: '/models/rusa.webp',
+  [RideType.PIRATE_SHIP]: '/models/pirate_ship.webp',
+  [RideType.KRAKEN_RIDE]: '/models/kraken.webp',
+  [RideType.INFERNAL_TOWER]: '/models/infernal_tower.webp',
+  [ShopType.FOOD_STALL]: '/models/food.webp',
+  [ShopType.DRINK_STAND]: '/models/drinks.webp',
+  [ShopType.GIFT_SHOP]: '/models/gift.webp',
+  [ServiceType.RESTROOM]: '/models/wc.webp',
+  [DecorationType.SPOOKY_TREE]: '/models/tree.webp',
+  [DecorationType.PUMPKIN]: '/models/pumpkin.webp',
+  [DecorationType.LANTERN]: '/models/lantern.webp',
+  [DecorationType.TRASH_CUBE]: '/models/trash_cube.webp',
+  [DecorationType.SKELETON_DECORATION]: '/models/skeleton_decoration.webp',
+  [DecorationType.FRANKENSTEIN_DECORATION]: '/models/frankenstein_decoration.webp',
 };
 
 const WIDE_BUILD_ASSETS = new Set<PlaceableBuildingKind>([

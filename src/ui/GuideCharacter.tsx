@@ -1,4 +1,5 @@
 import { useEffect, useState, useRef } from 'react';
+import { GAME_TITLE } from '../data/simulation';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ChevronRight, X } from 'lucide-react';
 
@@ -12,7 +13,7 @@ export interface GuideLine {
 const GUIDE_LINES: GuideLine[] = [
   {
     tag: 'Gate Keeper',
-    title: 'Welcome to Theme Spooky Park!',
+    title: `Welcome to ${GAME_TITLE}!`,
     text: 'I keep the gates, count the screams, and pretend everything is perfectly safe. Ready to build a nightmare guests will actually pay for?'
   },
   {
@@ -136,7 +137,7 @@ export function GuideCharacter({ onClose, lines = GUIDE_LINES, autoCloseMs, isMu
         <div className="px-guide__halo" />
         <img
           className="px-guide__gif"
-          src="/ui/spooky-character-talking.gif"
+          src="/ui/spooky-character-talking.webp"
           alt=""
           decoding="async"
         />

@@ -172,6 +172,16 @@ export function BuildingTooltip({ info }: BuildingTooltipProps) {
                   color={visibleInfo.activeRiders === 0 ? 'rgba(148,163,184,0.5)' : 'rgba(167,139,250,0.85)'}
                 />
               )}
+              {visibleInfo.queueLength != null && (
+                <Row
+                  label="Queue"
+                  value={`${visibleInfo.queueLength}`}
+                  color={visibleInfo.queueLength === 0 ? 'rgba(148,163,184,0.5)' : 'rgba(103,232,249,0.85)'}
+                />
+              )}
+              {visibleInfo.ridePhase === 'broken' && (
+                <Row label="Status" value="Broken down" color="rgba(251,113,133,0.95)" />
+              )}
             </div>
           </div>
         </motion.div>

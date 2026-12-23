@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { GridPosition, RideData, BuildingType, RideType, RIDE_SIZES } from '../types';
 import { GridHelper, GRID_SIZE } from '../utils/GridHelper';
 import { getBuildingCatalogItem } from '../data/buildings';
+import { getRecommendedPrice } from '../data/buildingEconomy';
+import { RIDE_STATS } from '../data/rides';
 import { loadBuildingGLTF } from '../core/AssetLoader';
 
 export class Ride {
@@ -9,9 +11,12 @@ export class Ride {
   public data: RideData;
   private animationParts: THREE.Object3D[] = [];
   private rotationSpeed: number = 0;
+  /** 0-1 share of `rotationSpeed` in use; eases toward what the ride is doing. */
+  private spinLevel = 0;
 
   constructor(position: GridPosition, rideType: RideType, id: string, accessCell: GridPosition) {
     const config = getBuildingCatalogItem(rideType);
+    const stats = RIDE_STATS[rideType];
 
     this.data = {
       id,
@@ -19,16 +24,19 @@ export class Ride {
       position,
       rideType,
       cost: config.cost,
-      capacity: this.getRideCapacity(rideType),
-      price: this.getRidePrice(rideType),
-      duration: this.getRideDuration(rideType),
-      funFactor: this.getHappinessBoost(rideType),
-      intensity: this.getRideIntensity(rideType),
-      reliability: this.getRideReliability(rideType),
+      capacity: stats.capacity,
+      // A new ride opens at the price guests consider fair.
+      price: getRecommendedPrice(config.valueScore, config.quality),
+      duration: stats.duration,
+      funFactor: stats.funFactor,
+      intensity: stats.intensity,
+      reliability: stats.reliability,
       quality: config.quality,
       valueScore: config.valueScore,
       queue: [],
       ridersCount: 0,
+      phase: 'idle',
+      phaseTimer: 0,
       accessCell,
       unlockRequirement: config.unlockRequirement
     };
@@ -44,89 +52,6 @@ export class Ride {
     const centerX = worldPos.x + (size.width - 1) * GRID_SIZE / 2;
     const centerZ = worldPos.z + (size.height - 1) * GRID_SIZE / 2;
     this.mesh.position.set(centerX, 0, centerZ);
-  }
-
-  private getRideCapacity(type: RideType): number {
-    const capacities: Record<RideType, number> = {
-      [RideType.CAROUSEL]: 8,
-      [RideType.FERRIS_WHEEL]: 12,
-      [RideType.ROLLER_COASTER]: 16,
-      [RideType.HAUNTED_HOUSE]: 6,
-      [RideType.PIRATE_SHIP]: 12,
-      [RideType.KRAKEN_RIDE]: 18,
-      [RideType.INFERNAL_TOWER]: 14
-    };
-    return capacities[type];
-  }
-
-  private getRidePrice(type: RideType): number {
-    const prices: Record<RideType, number> = {
-      [RideType.CAROUSEL]: 5,
-      [RideType.FERRIS_WHEEL]: 8,
-      [RideType.ROLLER_COASTER]: 13,
-      [RideType.HAUNTED_HOUSE]: 9,
-      [RideType.PIRATE_SHIP]: 8,
-      [RideType.KRAKEN_RIDE]: 11,
-      [RideType.INFERNAL_TOWER]: 10
-    };
-    return prices[type];
-  }
-
-  private getRideDuration(type: RideType): number {
-    const durations: Record<RideType, number> = {
-      [RideType.CAROUSEL]: 8,
-      [RideType.FERRIS_WHEEL]: 12,
-      [RideType.ROLLER_COASTER]: 10,
-      [RideType.HAUNTED_HOUSE]: 11,
-      [RideType.PIRATE_SHIP]: 9,
-      [RideType.KRAKEN_RIDE]: 11,
-      [RideType.INFERNAL_TOWER]: 9
-    };
-    return durations[type];
-  }
-
-  private getHappinessBoost(type: RideType): number {
-    // funBoost = funFactor × (quality / 60)
-    // Tier 1 – Entry (450):   Carousel  → ~8
-    // Tier 2 – Standard:      Ferris/Pirate → ~21 / ~27
-    // Tier 3 – Mid:           Haunted/Infernal → ~40 / ~50
-    // Tier 4 – Premium:       Kraken/Coaster → ~63 / ~80
-    const boosts: Record<RideType, number> = {
-      [RideType.CAROUSEL]:      10,  // 900  → ~8
-      [RideType.FERRIS_WHEEL]:  20,  // 850  → ~21
-      [RideType.KRAKEN_RIDE]:   26,  // 900  → ~29
-      [RideType.PIRATE_SHIP]:   32,  // 1100 → ~37
-      [RideType.HAUNTED_HOUSE]: 32,  // 1050 → ~40  (research needed)
-      [RideType.INFERNAL_TOWER]:38,  // 1250 → ~49
-      [RideType.ROLLER_COASTER]:56,  // 1700 → ~80
-    };
-    return boosts[type];
-  }
-
-  private getRideIntensity(type: RideType): number {
-    const intensities: Record<RideType, number> = {
-      [RideType.CAROUSEL]: 35,
-      [RideType.FERRIS_WHEEL]: 50,
-      [RideType.ROLLER_COASTER]: 82,
-      [RideType.HAUNTED_HOUSE]: 65,
-      [RideType.PIRATE_SHIP]: 66,
-      [RideType.KRAKEN_RIDE]: 79,
-      [RideType.INFERNAL_TOWER]: 76
-    };
-    return intensities[type];
-  }
-
-  private getRideReliability(type: RideType): number {
-    const reliabilities: Record<RideType, number> = {
-      [RideType.CAROUSEL]: 85,
-      [RideType.FERRIS_WHEEL]: 80,
-      [RideType.ROLLER_COASTER]: 72,
-      [RideType.HAUNTED_HOUSE]: 78,
-      [RideType.PIRATE_SHIP]: 79,
-      [RideType.KRAKEN_RIDE]: 74,
-      [RideType.INFERNAL_TOWER]: 77
-    };
-    return reliabilities[type];
   }
 
   private createRideMesh(type: RideType): void {
@@ -254,7 +179,7 @@ export class Ride {
 
       // Enable rotation once the model is in the scene
       this.animationParts.push(model);
-      this.rotationSpeed = 0.3;
+      this.rotationSpeed = 0.9;
     });
   }
 
@@ -426,24 +351,21 @@ export class Ride {
     });
   }
 
+  /**
+   * Animates the ride. It spins at full speed while a cycle runs, idles slowly
+   * between cycles and stops when broken, so the phase is readable at a glance.
+   */
   public update(deltaTime: number): void {
-    if (this.rotationSpeed > 0) {
-      this.animationParts.forEach(part => {
-        part.rotation.y += this.rotationSpeed * deltaTime;
-      });
-    }
-  }
+    if (this.rotationSpeed <= 0) return;
 
-  public addToQueue(visitorId: string): boolean {
-    if (this.data.queue.length < this.data.capacity * 2) {
-      this.data.queue.push(visitorId);
-      return true;
-    }
-    return false;
-  }
+    const phase = this.data.phase;
+    const target = phase === 'running' ? 1 : phase === 'broken' ? 0 : 0.18;
+    this.spinLevel += (target - this.spinLevel) * Math.min(1, deltaTime * 2.5);
 
-  public removeFromQueue(): string | undefined {
-    return this.data.queue.shift();
+    const step = this.rotationSpeed * this.spinLevel * deltaTime;
+    for (let i = 0; i < this.animationParts.length; i++) {
+      this.animationParts[i].rotation.y += step;
+    }
   }
 
   public dispose(): void {

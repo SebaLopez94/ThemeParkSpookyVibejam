@@ -59,7 +59,7 @@ export function MainMenu({ onNewGame, onLoadGame, onError }: MainMenuProps) {
     >
       {/* Background */}
       <img
-        src="/ui/menu-background.png"
+        src="/ui/menu-background.webp"
         alt=""
         aria-hidden="true"
         draggable={false}
@@ -107,7 +107,7 @@ export function MainMenu({ onNewGame, onLoadGame, onError }: MainMenuProps) {
           style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}
         >
           <img
-            src="/models/logo.png"
+            src="/models/logo.webp"
             alt="Theme Park Vibes"
             width={logoSize}
             height={logoSize}

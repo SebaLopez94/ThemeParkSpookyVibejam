@@ -2,6 +2,7 @@ import { CSSProperties } from 'react';
 import { Download, Lock, Ticket, Unlock, Upload, X } from 'lucide-react';
 import { EconomyState } from '../types';
 import { useIsMobile } from '../hooks/useIsMobile';
+import { MAX_TICKET_PRICE } from '../data/simulation';
 
 interface ParkPanelProps {
   economy: EconomyState;
@@ -95,14 +96,17 @@ export function ParkPanel({
               </span>
             </div>
             <span style={{ fontFamily: "'Press Start 2P', monospace", fontSize: isMobile ? 10 : 11, color: 'var(--px-gold)', background: 'rgba(251,191,36,0.1)', border: '1px solid rgba(251,191,36,0.22)', borderRadius: 5, padding: '4px 8px' }}>
-              ${Math.max(0, Math.min(50, Math.round(localTicketPrice || 0)))}
+              ${Math.max(0, Math.min(MAX_TICKET_PRICE, Math.round(localTicketPrice || 0)))}
             </span>
           </div>
 
           <div className="px-body" style={{ marginBottom: 8, fontSize: isMobile ? 10 : 11, lineHeight: 1.6, color: 'rgba(196,181,253,0.6)' }}>
-            Higher prices raise income, but can slow long-term momentum.
+            Guests think <span style={{ color: 'var(--px-gold)' }}>${economy.fairTicketPrice}</span> is fair for this park.
+            Charge more and fewer come, in a worse mood; they also pay it out of what they would spend inside.
           </div>
           <div className="px-body" style={{ marginBottom: 10, fontSize: isMobile ? 10 : 11, lineHeight: 1.5, color: 'rgba(196,181,253,0.5)' }}>
+            Income: <span style={{ color: 'var(--px-green-hi)' }}>${Math.round(economy.incomePerMinute).toLocaleString()}</span> / min
+            {' · '}
             Upkeep: <span style={{ color: 'var(--px-gold)' }}>${economy.maintenancePerMinute.toLocaleString()}</span> / min
           </div>
 
@@ -115,7 +119,7 @@ export function ParkPanel({
               pattern="[0-9]*"
               aria-label="Entry ticket price"
               min={0}
-              max={50}
+              max={MAX_TICKET_PRICE}
               value={localTicketPrice}
               onChange={e => onTicketPriceChange(Number(e.target.value))}
               onBlur={onTicketPriceCommit}

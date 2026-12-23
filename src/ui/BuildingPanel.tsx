@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { ArrowRightLeft, Settings2, Trash2, X } from 'lucide-react';
-import { BuildingType, GridPosition, SelectedBuildingInfo } from '../types';
+import { BuildingType, GridPosition, RidePhase, SelectedBuildingInfo } from '../types';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { getRecommendedPrice } from '../data/buildingEconomy';
+import { SELL_REFUND_RATIO } from '../data/simulation';
 
 interface BuildingPanelProps {
   building: SelectedBuildingInfo;
@@ -28,6 +29,13 @@ function formatMoney(value: number): string {
   return `$${Math.round(value).toLocaleString()}`;
 }
 
+const RIDE_PHASE_LABEL: Record<RidePhase, string> = {
+  idle: 'Waiting for guests',
+  boarding: 'Boarding',
+  running: 'Running',
+  broken: 'Broken down - repairing',
+};
+
 export function BuildingPanel({ building, onClose, onDelete, onMove, onPriceChange }: BuildingPanelProps) {
   const [localPrice, setLocalPrice] = useState(building.currentPrice ?? MIN_PRICE);
   const [confirmSell, setConfirmSell] = useState(false);
@@ -45,12 +53,10 @@ export function BuildingPanel({ building, onClose, onDelete, onMove, onPriceChan
     if (clamped !== building.currentPrice) onPriceChange(building.position, clamped);
   };
 
-  const refundAmount = Math.floor(building.buildCost * 0.5);
+  const refundAmount = Math.floor(building.buildCost * SELL_REFUND_RATIO);
   const recommendedPrice = building.currentPrice === null ? null : getRecommendedPrice(building.valueScore, building.quality);
   const previewPrice = building.currentPrice === null ? null : Math.max(MIN_PRICE, Math.min(MAX_PRICE, Math.round(localPrice || 0)));
   const priceStatus = getPriceStatus(previewPrice, recommendedPrice);
-  const isDecoration = building.buildingType === BuildingType.DECORATION;
-  const isRide = building.buildingType === BuildingType.RIDE;
   const priceLabel = building.buildingType === BuildingType.RIDE ? 'Admission Price' : 'Service Price';
 
   const panelStyle = isMobile
@@ -117,6 +123,25 @@ export function BuildingPanel({ building, onClose, onDelete, onMove, onPriceChan
               value={building.maintenancePerMinute > 0 ? `${formatMoney(building.maintenancePerMinute)} / min` : '$0 / min'}
               tone={building.maintenancePerMinute > 0 ? 'warn' : 'good'}
             />
+            {building.ridePhase != null && building.capacity != null && (
+              <>
+                <Metric
+                  label="Status"
+                  value={RIDE_PHASE_LABEL[building.ridePhase]}
+                  tone={building.ridePhase === 'broken' ? 'warn' : building.ridePhase === 'running' ? 'good' : 'neutral'}
+                />
+                <Metric
+                  label="Riders"
+                  value={`${building.activeRiders ?? 0} / ${building.capacity} every ${building.rideDuration ?? 0}s`}
+                  tone="neutral"
+                />
+                <Metric
+                  label="Queue"
+                  value={`${building.queueLength ?? 0} waiting`}
+                  tone={(building.queueLength ?? 0) > building.capacity * 2 ? 'warn' : 'neutral'}
+                />
+              </>
+            )}
           </div>
 
           {building.currentPrice !== null ? (

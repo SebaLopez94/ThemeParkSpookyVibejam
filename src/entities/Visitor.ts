@@ -2,6 +2,14 @@ import * as THREE from 'three';
 import { GridPosition, VisitorData, VisitorNeedType, VisitorPersonality, VisitorThought } from '../types';
 import { GridHelper } from '../utils/GridHelper';
 import { isMobile } from '../utils/platform';
+import {
+  HAPPINESS_MODIFIER_LIMIT,
+  HAPPINESS_WEIGHTS,
+  NATURAL_STAY_SECONDS,
+  NEED_DECAY_PER_SECOND,
+  QUEUE_PATIENCE_SECONDS,
+  VISITOR_WALLET,
+} from '../data/simulation';
 
 const PERSONALITIES: VisitorPersonality[] = ['thrill_seeker', 'foodie', 'relaxer'];
 export type VisitorKidNumber = 1 | 2 | 3;
@@ -119,8 +127,28 @@ export class Visitor {
   private static readonly RIDE_COOLDOWN = 60; // seconds before re-entering same ride
   private rideLastUsed: Map<string, number> = new Map();
 
-  constructor(id: string, startPosition: GridPosition, forcedKidNumber?: VisitorKidNumber) {
+  /**
+   * Park time in seconds as of the last update. Every timer on a visitor (mood
+   * cooldowns, ride cooldowns) is measured against it, never the wall clock, so
+   * pausing or speeding up the park affects them like everything else.
+   */
+  private clock: number;
+
+  // ── Queueing ──────────────────────────────────────────────────────────────
+  /** True while standing in a ride's line; the visitor then only shuffles to its spot. */
+  private queueing = false;
+  private readonly queueSpot = { x: 0, z: 0 };
+  private readonly queueFacing = { x: 0, z: 0 };
+  private queueWaitSeconds = 0;
+  /** Seconds this visitor tolerates in one queue; fixed by personality at spawn. */
+  public readonly queuePatience: number;
+
+  /**
+   * @param now - park time in seconds at spawn (see `clock`)
+   */
+  constructor(id: string, startPosition: GridPosition, now: number, forcedKidNumber?: VisitorKidNumber) {
     const worldPos = GridHelper.gridToWorld(startPosition);
+    this.clock = now;
 
     const personality = pickRandomPersonality();
     this.kidNumber = forcedKidNumber ?? ((Math.floor(Math.random() * 3) + 1) as VisitorKidNumber);
@@ -129,6 +157,9 @@ export class Visitor {
     this.funMult    = personality === 'thrill_seeker' ? 1.25 : personality === 'relaxer' ? 0.80 : 1.0;
     this.hungerMult = personality === 'foodie'        ? 1.20 : personality === 'relaxer' ? 0.85 : 1.0;
     this.thirstMult = personality === 'foodie'        ? 1.15 : personality === 'relaxer' ? 0.85 : 1.0;
+
+    const patienceBase = QUEUE_PATIENCE_SECONDS.min + Math.random() * (QUEUE_PATIENCE_SECONDS.max - QUEUE_PATIENCE_SECONDS.min);
+    this.queuePatience = patienceBase * (personality === 'relaxer' ? 1.3 : personality === 'thrill_seeker' ? 0.85 : 1.0);
 
     this.data = {
       id,
@@ -140,7 +171,7 @@ export class Visitor {
         hunger: 70,
         thirst: 70,
         hygiene: 90,
-        money: 60 + Math.floor(Math.random() * 91), // $60–$150
+        money: VISITOR_WALLET.min + Math.floor(Math.random() * (VISITOR_WALLET.max - VISITOR_WALLET.min + 1)),
         happiness: 30 * 0.4 + 70 * 0.2 + 70 * 0.2 + 90 * 0.2 // = 58
       },
       currentActivity: null,
@@ -148,8 +179,9 @@ export class Visitor {
       lastThought: null,
       personality,
       moodMomentum: 0,
+      happinessModifier: 0,
       timeInPark: 0,
-      naturalLeaveDuration: 180 + Math.random() * 120,
+      naturalLeaveDuration: NATURAL_STAY_SECONDS.min + Math.random() * (NATURAL_STAY_SECONDS.max - NATURAL_STAY_SECONDS.min),
       rideUseCounts: {},
     };
 
@@ -245,11 +277,21 @@ export class Visitor {
   }
 
   /**
-   * @param now       - performance.now()/1000, computed once in VisitorSystem.update()
-   * @param moodDecay - Math.pow(0.995, deltaTime*60), computed once per frame
+   * @param now           - park time in seconds, advanced once per step by VisitorSystem
+   * @param moodDecay     - momentum decay factor for this step, computed once per step
+   * @param modifierDecay - happiness-modifier decay factor for this step, computed once per step
    */
-  public update(deltaTime: number, hygieneDecayMultiplier: number, now: number, moodDecay: number): void {
+  public update(deltaTime: number, hygieneDecayMultiplier: number, now: number, moodDecay: number, modifierDecay: number): void {
+    this.clock = now;
     if (this.isMoving) this.walkClock += deltaTime;
+
+    if (this.queueing) {
+      this.queueWaitSeconds += deltaTime;
+      this.shuffleToQueueSpot(deltaTime);
+      this.updateNeeds(deltaTime, hygieneDecayMultiplier, moodDecay, modifierDecay);
+      this.updateMoodSprite(now);
+      return;
+    }
 
     // Entry animation: shrink + rise as visitor "boards" the ride
     if (this.entryAnimTimer > 0) {
@@ -280,7 +322,7 @@ export class Visitor {
           this.mesh.visible = true;
         }
       }
-      this.updateNeeds(deltaTime, hygieneDecayMultiplier, moodDecay);
+      this.updateNeeds(deltaTime, hygieneDecayMultiplier, moodDecay, modifierDecay);
       this.updateMoodSprite(now);
       return;
     }
@@ -315,8 +357,71 @@ export class Visitor {
     }
 
     this.updateWalkPresentation(deltaTime);
-    this.updateNeeds(deltaTime, hygieneDecayMultiplier, moodDecay);
+    this.updateNeeds(deltaTime, hygieneDecayMultiplier, moodDecay, modifierDecay);
     this.updateMoodSprite(now);
+  }
+
+  // ── Queueing ──────────────────────────────────────────────────────────────
+
+  public get isQueueing(): boolean {
+    return this.queueing;
+  }
+
+  /** Seconds spent in the current queue. */
+  public get queueWait(): number {
+    return this.queueWaitSeconds;
+  }
+
+  /** Joins a ride's line. Call `setQueueSpot` right after to place the visitor. */
+  public startQueueing(): void {
+    this.queueing = true;
+    this.queueWaitSeconds = 0;
+    this.data.currentActivity = 'queue';
+    this.data.activityTimer = 0;
+    this.data.targetPosition = null;
+    this.data.path = [];
+    this.pathIndex = 0;
+  }
+
+  /** Where to stand in the line, and the point to face (the ride). World units. */
+  public setQueueSpot(x: number, z: number, faceX: number, faceZ: number): void {
+    this.queueSpot.x = x;
+    this.queueSpot.z = z;
+    this.queueFacing.x = faceX;
+    this.queueFacing.z = faceZ;
+  }
+
+  /** Leaves the line, either to board or to walk away. */
+  public stopQueueing(): void {
+    if (!this.queueing) return;
+    this.queueing = false;
+    this.queueWaitSeconds = 0;
+    this.data.currentActivity = null;
+    this.setMoving(false);
+  }
+
+  private shuffleToQueueSpot(deltaTime: number): void {
+    const dx = this.queueSpot.x - this.data.position.x;
+    const dz = this.queueSpot.z - this.data.position.z;
+    const distSq = dx * dx + dz * dz;
+
+    if (distSq < 0.0025) { // within 5 cm: stand still and watch the ride
+      this.setMoving(false);
+      const fx = this.queueFacing.x - this.data.position.x;
+      const fz = this.queueFacing.z - this.data.position.z;
+      if (Math.abs(fx) > 0.001 || Math.abs(fz) > 0.001) this.mesh.rotation.y = Math.atan2(fx, fz);
+      this.mesh.position.y = THREE.MathUtils.lerp(this.mesh.position.y, 0, 0.22);
+      return;
+    }
+
+    this.setMoving(true);
+    const distance = Math.sqrt(distSq);
+    const ratio = Math.min((this.moveSpeed * deltaTime) / distance, 1);
+    this.data.position.x += dx * ratio;
+    this.data.position.z += dz * ratio;
+    this.mesh.position.x = this.data.position.x;
+    this.mesh.position.z = this.data.position.z;
+    this.mesh.rotation.y = Math.atan2(dx, dz);
   }
 
   private updateWalkPresentation(deltaTime: number): void {
@@ -370,24 +475,30 @@ export class Visitor {
     this.mesh.rotation.y = Math.atan2(dx, dz);
   }
 
-  private updateNeeds(deltaTime: number, hygieneDecayMultiplier: number, moodDecay: number): void {
+  private updateNeeds(deltaTime: number, hygieneDecayMultiplier: number, moodDecay: number, modifierDecay: number): void {
+    const needs = this.data.needs;
     // funMult/hungerMult/thirstMult are baked at construction — no string comparisons per frame.
-    this.data.needs.fun    = Math.max(0, this.data.needs.fun    - deltaTime * 0.70 * this.funMult);
-    this.data.needs.hunger = Math.max(0, this.data.needs.hunger - deltaTime * 0.50 * this.hungerMult);
-    this.data.needs.thirst = Math.max(0, this.data.needs.thirst - deltaTime * 0.60 * this.thirstMult);
+    // Nobody gets bored while they are on a ride.
+    if (this.data.currentActivity !== 'ride') {
+      needs.fun = Math.max(0, needs.fun - deltaTime * NEED_DECAY_PER_SECOND.fun * this.funMult);
+    }
+    needs.hunger = Math.max(0, needs.hunger - deltaTime * NEED_DECAY_PER_SECOND.hunger * this.hungerMult);
+    needs.thirst = Math.max(0, needs.thirst - deltaTime * NEED_DECAY_PER_SECOND.thirst * this.thirstMult);
     // hygieneDecayMultiplier arrives already clamped [0.35, 1] from VisitorSystem — no re-clamp needed.
-    this.data.needs.hygiene   = Math.max(0, this.data.needs.hygiene - deltaTime * 0.30 * hygieneDecayMultiplier);
-    this.data.needs.happiness = this.calculateHappiness();
+    needs.hygiene = Math.max(0, needs.hygiene - deltaTime * NEED_DECAY_PER_SECOND.hygiene * hygieneDecayMultiplier);
 
     this.data.timeInPark += deltaTime;
-    // moodDecay = Math.pow(0.995, deltaTime*60) computed once per frame in VisitorSystem.
+    // Both factors are computed once per step in VisitorSystem.
     this.data.moodMomentum *= moodDecay;
+    this.data.happinessModifier *= modifierDecay;
+    needs.happiness = this.calculateHappiness();
   }
 
   private calculateHappiness(): number {
     const { fun, hunger, thirst, hygiene } = this.data.needs;
 
-    const base = fun * 0.4 + hunger * 0.2 + thirst * 0.2 + hygiene * 0.2;
+    const base = fun * HAPPINESS_WEIGHTS.fun + hunger * HAPPINESS_WEIGHTS.hunger
+      + thirst * HAPPINESS_WEIGHTS.thirst + hygiene * HAPPINESS_WEIGHTS.hygiene;
 
     // Critical-need penalties: being bored, hungry, thirsty or dirty actively drags
     // down happiness — no single need should mask the others.
@@ -397,7 +508,8 @@ export class Visitor {
     const thirstPenalty  = thirst  < 40 ? (40 - thirst)  * 1.20 : 0; // up to −48
     const hygienePenalty = hygiene < 30 ? (30 - hygiene) * 0.80 : 0; // up to −24
 
-    return Math.max(0, base - funPenalty - hungerPenalty - thirstPenalty - hygienePenalty);
+    const score = base - funPenalty - hungerPenalty - thirstPenalty - hygienePenalty + this.data.happinessModifier;
+    return Math.max(0, Math.min(100, score));
   }
 
   private updateMoodSprite(now: number): void {
@@ -420,11 +532,8 @@ export class Visitor {
     this.emojiMaterial.opacity = THREE.MathUtils.lerp(this.emojiMaterial.opacity, targetOpacity, 0.28);
   }
 
-  /**
-   * @param now - pass performance.now()/1000 from the caller to avoid a redundant system call
-   *              in the per-frame hot path; omit only in event-driven (non-frame) contexts.
-   */
-  public canShowMood(kind: VisitorThought['kind'], now = performance.now() / 1000): boolean {
+  /** @param now - park time in seconds; defaults to the visitor's own clock. */
+  public canShowMood(kind: VisitorThought['kind'], now = this.clock): boolean {
     if (now < this.moodCooldownUntil) return false;
     if (!this.mesh.visible) return false;
     if (this.activeMoodKind === kind && now < this.activeMoodUntil) return false;
@@ -438,7 +547,7 @@ export class Visitor {
   public showMoodWithOptions(
     thought: VisitorThought,
     options?: { force?: boolean; cooldownSeconds?: number },
-    now = performance.now() / 1000
+    now = this.clock
   ): void {
     if (!options?.force && !this.canShowMood(thought.kind)) return;
     this.data.lastThought = thought;
@@ -494,9 +603,27 @@ export class Visitor {
     this.data.needs.happiness = this.calculateHappiness();
   }
 
+  /**
+   * Records an event that makes the visitor happier or unhappier. The change
+   * lands in `happinessModifier`, which fades over time, so it survives the
+   * needs-based recalculation that runs every step.
+   */
   public adjustHappiness(amount: number): void {
-    this.data.needs.happiness = Math.max(0, Math.min(100, this.data.needs.happiness + amount));
+    this.data.happinessModifier = Math.max(
+      -HAPPINESS_MODIFIER_LIMIT,
+      Math.min(HAPPINESS_MODIFIER_LIMIT, this.data.happinessModifier + amount)
+    );
+    this.data.needs.happiness = this.calculateHappiness();
     this.data.moodMomentum = Math.max(-1, Math.min(1, this.data.moodMomentum + amount * 0.015));
+  }
+
+  /**
+   * Takes the entry ticket out of the visitor's pocket. Paying more than the
+   * park is worth leaves them grumpy from the first step.
+   */
+  public payEntryTicket(price: number, happinessPenalty: number): void {
+    this.data.needs.money = Math.max(0, this.data.needs.money - price);
+    if (happinessPenalty > 0) this.adjustHappiness(-happinessPenalty);
   }
 
   public setThought(thought: VisitorThought | null): void {
@@ -507,12 +634,17 @@ export class Visitor {
     this.data.lastThought = thought;
   }
 
-  public markRideUsed(rideId: string, now = performance.now() / 1000): void {
+  public markRideUsed(rideId: string, now = this.clock): void {
     this.rideLastUsed.set(rideId, now);
     this.data.rideUseCounts[rideId] = (this.data.rideUseCounts[rideId] ?? 0) + 1;
   }
 
-  public canUseRide(rideId: string, now = performance.now() / 1000): boolean {
+  /** Starts the ride's cooldown without counting a use: the visitor gave up on it for now. */
+  public avoidRide(rideId: string, now = this.clock): void {
+    this.rideLastUsed.set(rideId, now);
+  }
+
+  public canUseRide(rideId: string, now = this.clock): boolean {
     const lastUsed = this.rideLastUsed.get(rideId);
     if (lastUsed === undefined) return true;
     return now - lastUsed >= Visitor.RIDE_COOLDOWN;

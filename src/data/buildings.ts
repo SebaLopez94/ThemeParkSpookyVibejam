@@ -20,65 +20,70 @@ const PATH_DEFINITION: BuildingCatalogItem = {
   valueScore: 0
 };
 
+// Ride tiers. `quality` and `valueScore` set the price guests find fair
+// (see getRecommendedPrice) and `quality` scales the fun a ride delivers:
+// funBoost = funFactor (data/rides.ts) x quality / 60.
 const BUILDING_CATALOG: Partial<Record<PlaceableBuildingKind, BuildingCatalogItem>> = {
   [RideType.CAROUSEL]: {
     type: BuildingType.RIDE,
     subType: RideType.CAROUSEL,
     ...BUILDING_DISPLAY[RideType.CAROUSEL],
     cost: 450,
-    quality: 48,   // funBoost ≈  8  (10 × 48/60)
-    valueScore: 4
-  },
-  [RideType.FERRIS_WHEEL]: {
-    type: BuildingType.RIDE,
-    subType: RideType.FERRIS_WHEEL,
-    ...BUILDING_DISPLAY[RideType.FERRIS_WHEEL],
-    cost: 850,
-    quality: 63,   // funBoost ≈ 21  (20 × 63/60)
-    valueScore: 7,
-    unlockRequirement: 'research_eye_of_doom'
-  },
-  [RideType.ROLLER_COASTER]: {
-    type: BuildingType.RIDE,
-    subType: RideType.ROLLER_COASTER,
-    ...BUILDING_DISPLAY[RideType.ROLLER_COASTER],
-    cost: 1700,
-    quality: 86,   // funBoost ≈ 80  (56 × 86/60)
-    valueScore: 14,
-    unlockRequirement: 'research_terror_coaster'
-  },
-  [RideType.HAUNTED_HOUSE]: {
-    type: BuildingType.RIDE,
-    subType: RideType.HAUNTED_HOUSE,
-    ...BUILDING_DISPLAY[RideType.HAUNTED_HOUSE],
-    cost: 1050,
-    quality: 74,   // funBoost ≈ 40  (32 × 74/60)
-    valueScore: 10,
-    unlockRequirement: 'research_haunted_house'
+    quality: 52,   // funBoost ~14, fair price $6
+    valueScore: 3
   },
   [RideType.PIRATE_SHIP]: {
     type: BuildingType.RIDE,
     subType: RideType.PIRATE_SHIP,
     ...BUILDING_DISPLAY[RideType.PIRATE_SHIP],
-    cost: 1100,
-    quality: 70,   // funBoost ≈ 33  (28 × 70/60)
-    valueScore: 9
+    cost: 900,
+    quality: 62,   // funBoost ~27, fair price $9
+    valueScore: 6
+  },
+  [RideType.FERRIS_WHEEL]: {
+    type: BuildingType.RIDE,
+    subType: RideType.FERRIS_WHEEL,
+    ...BUILDING_DISPLAY[RideType.FERRIS_WHEEL],
+    cost: 1400,
+    quality: 64,   // funBoost ~30, fair price $9
+    valueScore: 6,
+    unlockRequirement: 'research_eye_of_doom'
   },
   [RideType.KRAKEN_RIDE]: {
     type: BuildingType.RIDE,
     subType: RideType.KRAKEN_RIDE,
     ...BUILDING_DISPLAY[RideType.KRAKEN_RIDE],
-    cost: 900,
-    quality: 66,   // funBoost ≈ 27  (24 × 66/60)
-    valueScore: 8
+    cost: 2200,
+    quality: 68,   // funBoost ~41, fair price $11
+    valueScore: 9,
+    unlockRequirement: 'research_kraken'
+  },
+  [RideType.HAUNTED_HOUSE]: {
+    type: BuildingType.RIDE,
+    subType: RideType.HAUNTED_HOUSE,
+    ...BUILDING_DISPLAY[RideType.HAUNTED_HOUSE],
+    cost: 3000,
+    quality: 72,   // funBoost ~48, fair price $12
+    valueScore: 10,
+    unlockRequirement: 'research_haunted_house'
   },
   [RideType.INFERNAL_TOWER]: {
     type: BuildingType.RIDE,
     subType: RideType.INFERNAL_TOWER,
     ...BUILDING_DISPLAY[RideType.INFERNAL_TOWER],
-    cost: 1250,
-    quality: 78,   // funBoost ≈ 49  (38 × 78/60)
-    valueScore: 10
+    cost: 4000,
+    quality: 76,   // funBoost ~61, fair price $14
+    valueScore: 12,
+    unlockRequirement: 'research_infernal_tower'
+  },
+  [RideType.ROLLER_COASTER]: {
+    type: BuildingType.RIDE,
+    subType: RideType.ROLLER_COASTER,
+    ...BUILDING_DISPLAY[RideType.ROLLER_COASTER],
+    cost: 6500,
+    quality: 86,   // funBoost ~89, fair price $17
+    valueScore: 16,
+    unlockRequirement: 'research_terror_coaster'
   },
   [ShopType.FOOD_STALL]: {
     type: BuildingType.SHOP,
@@ -105,7 +110,8 @@ const BUILDING_CATALOG: Partial<Record<PlaceableBuildingKind, BuildingCatalogIte
     cost: 360,
     quality: 60,
     valueScore: 10,
-    statBars: [{ label: 'FUN', filled: 5 }]
+    statBars: [{ label: 'FUN', filled: 5 }],
+    unlockRequirement: 'research_voodoo_trinkets'
   },
   [ServiceType.RESTROOM]: {
     type: BuildingType.SERVICE,
@@ -159,7 +165,8 @@ const BUILDING_CATALOG: Partial<Record<PlaceableBuildingKind, BuildingCatalogIte
     cost: 65,
     quality: 54,
     valueScore: 0,
-    statBars: [{ label: 'APPEAL', filled: 6 }]
+    statBars: [{ label: 'APPEAL', filled: 6 }],
+    unlockRequirement: 'research_macabre_props'
   },
   [DecorationType.FRANKENSTEIN_DECORATION]: {
     type: BuildingType.DECORATION,
@@ -168,23 +175,20 @@ const BUILDING_CATALOG: Partial<Record<PlaceableBuildingKind, BuildingCatalogIte
     cost: 80,
     quality: 56,
     valueScore: 0,
-    statBars: [{ label: 'APPEAL', filled: 8 }]
+    statBars: [{ label: 'APPEAL', filled: 8 }],
+    unlockRequirement: 'research_macabre_props'
   }
 };
 
+/** What a new park can build before any research. Everything else has an `unlockRequirement`. */
 export const INITIAL_UNLOCKED_BUILDINGS: PlaceableBuildingKind[] = [
   RideType.CAROUSEL,
   RideType.PIRATE_SHIP,
-  RideType.KRAKEN_RIDE,
-  RideType.INFERNAL_TOWER,
   ShopType.FOOD_STALL,
   ShopType.DRINK_STAND,
-  ShopType.GIFT_SHOP,
   ServiceType.RESTROOM,
   DecorationType.SPOOKY_TREE,
   DecorationType.PUMPKIN,
-  DecorationType.SKELETON_DECORATION,
-  DecorationType.FRANKENSTEIN_DECORATION,
   DecorationType.LANTERN,
   DecorationType.TRASH_CUBE
 ];
@@ -199,6 +203,11 @@ export function getBuildingCatalogItem(kind: PlaceableBuildingKind): BuildingCat
     throw new Error(`Missing building catalog entry for ${kind}`);
   }
   return { ...item };
+}
+
+/** Whether this version of the game can still build `kind`. */
+export function isInCatalog(kind: PlaceableBuildingKind): boolean {
+  return Boolean(BUILDING_CATALOG[kind]);
 }
 
 export function getAllCatalogItems(): BuildingCatalogItem[] {
